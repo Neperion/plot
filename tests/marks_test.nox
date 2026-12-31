@@ -1,0 +1,327 @@
+// Every mark puts the numbers where the axes say they are.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+testing := std.testing;
+plot := import("../plot.nox");
+scene := import("../plot/scene.nox");
+show := import("drawn.nox");
+drawn := show.drawn;
+Error := show.Error;
+
+FIRST := plot.LIGHT.series[0];
+SECOND := plot.LIGHT.series[1];
+
+near := proc(a: [2]f32, b: [2]f32) -> Result(Error) {
+    if math.fabs(a[0] - b[0]) > 0.02 or math.fabs(a[1] - b[1]) > 0.02 {
+        std.io.eprintln(f"{a[0]} {a[1]} is not at {b[0]} {b[1]}");
+        return .{ .err = .{ .std = testing.fail() } };
+    }
+    return .ok;
+};
+
+test_line := proc() -> Result(Error) {
+    x := [0.0, 1.0, 2.5, 4.0];
+    y := [1.0, -2.0, 0.5, 3.0];
+    d := try drawn(.{ }, proc(p:) { p.line(x&, y&) });
+    defer d.drop();
+    line := d.first_line();
+    try testing.expect_equal(4, line.len);
+    for i: in 0..4 { try near(line[i]*, d.at(x[i], y[i])) }
+    // (one line has no name, so there is no legend)
+    try testing.expect_equal(1, d.count().lines);
+    return .ok;
+};
+
+// Numbers that lie apart: a field of structs, a column of a table (an array
+// that says where its items are, as sci's do), even steps.
+test_columns := proc() -> Result(Error) {
+    rows := [Row{ .time = 1.0, .count = 7 }, Row{ .time = 2.0, .count = 5 }, Row{ .time = 4.0, .count = 300 }];
+    table: [9]i32 = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    third := Strides{ .data = table[2]&, .shape = [3], .strides = [3] };       // 2, 5, 8
+    back := Strides{ .data = table[8]&, .shape = [3], .strides = [-4] };       // 8, 4, 0
+    d := try drawn(.{ }, proc(p:) {
+        p.line(plot.field(rows&, "time"), plot.field(rows&, "count"), "fields");
+        p.line(plot.every(0.5, 1.0), plot.column(third), "a column");
+        p.line(plot.column(back), plot.column(third), "backwards");
+    });
+    defer d.drop();
+    want := [[[1.0, 7.0], [2.0, 5.0], [4.0, 300.0]], [[1.0, 2.0], [1.5, 5.0], [2.0, 8.0]], [[8.0, 2.0], [4.0, 5.0], [0.0, 8.0]]];
+    k: usize = 0;
+    for c: in d.cmds() {
+        l := c*.lines orelse continue;
+        if k == 3 { break }                  // (the names have lines too)
+        for at: in want[k]&, q: in d.points(l.first, l.count) { try near(q*, d.at(at*[0], at*[1])) }
+        k += 1;
+    }
+    try testing.expect_equal(3, k);
+    return .ok;
+};
+
+Row := struct { time: f64, name: *str = "row"&, count: u16 };
+Strides := struct { data: [*]i32, shape: [1]usize, strides: [1]isize };
+
+test_gaps := proc() -> Result(Error) {
+    x := [0.0, 1.0, 2.0, 3.0, 4.0];
+    y := [1.0, 2.0, f64.nan, 2.0, 1.0];
+    d := try drawn(.{ }, proc(p:) { p.line(x&, y&) });
+    defer d.drop();
+    breaks: usize = 0;
+    for q: in d.first_line() { breaks += 1 if scene.is_break(q*) else 0 }
+    try testing.expect_equal(1, breaks);
+    return .ok;
+};
+
+test_every_type := proc() -> Result(Error) {
+    same := proc(y: plot.Column) -> Result(Error) {
+        d := try drawn(.{ }, proc(p:) { p.points(plot.every(1.0), y) });
+        defer d.drop();
+        for c: in d.cmds() {
+            if c*.marks => m: {
+                try testing.expect_equal(3, m.count);
+                for q: in d.points(m.first, m.count), i: usize in 0.. { try near(q*, d.at(f64.from(i), [3.0, 1.0, 2.0][i])) }
+                return .ok;
+            }
+        }
+        return .{ .err = .{ .std = testing.fail() } };
+    };
+    try same([3.0, 1.0, 2.0]&);
+    f: [3]f32 = [3.0, 1.0, 2.0];
+    try same(f&);
+    i: [3]i32 = [3, 1, 2];
+    try same(i&);
+    b: [3]u8 = [3, 1, 2];
+    try same(b&);
+    n: [3]usize = [3, 1, 2];
+    try same(n&);
+    Row := struct { name: u8, value: i64 };
+    rows := [Row{ .name = 1, .value = 3 }, Row{ .name = 2, .value = 1 }, Row{ .name = 3, .value = 2 }];
+    try same(plot.field(rows&, "value"));
+    return .ok;
+};
+
+test_bars := proc() -> Result(Error) {
+    names := ["tea"&, "coffee"&, "water"&];
+    y := [3.0, -1.0, 2.0];
+    d := try drawn(.{ }, proc(p:) { p.bars(names&, y&, "", .{ .values = true }) });
+    defer d.drop();
+    boxes := try d.boxes(testing.allocator, FIRST);
+    defer testing.allocator.free(boxes);
+    try testing.expect_equal(3, boxes.len);
+    for b: in boxes, i: usize in 0.. {
+        (end:, foot:) = (d.at(f64.from(i), y[i]), d.at(f64.from(i), 0.0));
+        try near([b*.x + b*.w * 0.5, b*.y], [end[0], math.min(end[1], foot[1])]);
+        try testing.expect(math.fabs(b*.h - math.fabs(end[1] - foot[1])) < 0.02);
+    }
+    for text: in ["tea"&, "coffee"&, "water"&, "3"&, "−1"&, "2"&]& { try testing.expect(d.says(text*)) }
+    return .ok;
+};
+
+test_stacked_bars := proc() -> Result(Error) {
+    x := [2024, 2025];
+    (a:, b:) = ([1.0, 2.0], [3.0, 1.0]);
+    d := try drawn(.{ }, proc(p:) {
+        p.bars(x&, a&, "a", .{ .stacked = true });
+        p.bars(x&, b&, "b", .{ .stacked = true });
+    });
+    defer d.drop();
+    top := try d.boxes(testing.allocator, SECOND);
+    defer testing.allocator.free(top);
+    // (the legend's square is one of them)
+    found: usize = 0;
+    for r: in top {
+        for i: usize in 0..2 {
+            end := d.at(f64.from(x[i]), a[i] + b[i]);
+            if math.fabs(r*.x + r*.w * 0.5 - end[0]) < 0.02 and math.fabs(r*.y - end[1]) < 0.02 { found += 1 }
+        }
+    }
+    try testing.expect_equal(2, found);
+    return .ok;
+};
+
+test_histogram := proc() -> Result(Error) {
+    v := [0.5, 1.5, 1.6, 2.5, 2.6, 2.7, f64.nan];
+    d := try drawn(.{ }, proc(p:) { p.histogram(v&, "", .{ .step = 1.0 }) });
+    defer d.drop();
+    boxes := try d.boxes(testing.allocator, FIRST);
+    defer testing.allocator.free(boxes);
+    try testing.expect_equal(3, boxes.len);
+    for b: in boxes, i: usize in 0.. {
+        try near([b*.x + b*.w * 0.5, b*.y], d.at(f64.from(i) + 0.5, f64.from(i + 1)));
+    }
+    // as shares, the areas add up to 1
+    s := try drawn(.{ }, proc(p:) { p.histogram(v&, "", .{ .step = 1.0, .share = true }) });
+    defer s.drop();
+    all := try s.boxes(testing.allocator, FIRST);
+    defer testing.allocator.free(all);
+    sum: f32 = 0.0;
+    for b: in all { sum += b*.h }
+    try testing.expect(math.fabs(sum - (s.at(0.0, 0.0)[1] - s.at(0.0, 1.0)[1])) < 0.1);
+    return .ok;
+};
+
+test_areas := proc() -> Result(Error) {
+    x := [0.0, 1.0, 2.0];
+    (low:, high:) = ([1.0, 2.0, 1.0], [2.0, 4.0, 3.0]);
+    d := try drawn(.{ }, proc(p:) {
+        p.area(x&, high&, "area");
+        p.band(x&, low&, high&, "band");
+    });
+    defer d.drop();
+    try testing.expect_equal(2, d.count().areas);
+    // (an area stands on 0)
+    try testing.expect(d.job*.fig.root?*.sy.low <= 0.0);
+    return .ok;
+};
+
+test_errors := proc() -> Result(Error) {
+    x := [1.0, 2.0];
+    (y:, e:) = ([5.0, 7.0], [0.5, 1.0]);
+    d := try drawn(.{ }, proc(p:) { p.errors(x&, y&, e&) });
+    defer d.drop();
+    try testing.expect_equal(2, d.count().marks);
+    // the axis holds the ends too
+    try testing.expect(d.job*.fig.root?*.sy.low <= 4.5 and d.job*.fig.root?*.sy.high >= 8.0);
+    return .ok;
+};
+
+test_heatmap := proc() -> Result(Error) {
+    v := [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+    d := try drawn(.{ }, proc(p:) { p.heatmap(v&, 3, "°C") });
+    defer d.drop();
+    for c: in d.cmds() {
+        if c*.picture => q: and q.width * q.height == 6 {
+            // (the first row is at the start of the axis: below)
+            light := plot.LIGHT.ramp[0];
+            dark := plot.LIGHT.ramp[plot.LIGHT.ramp.len - 1];
+            try testing.expect_equal(light, q.pixels[3]*);
+            try testing.expect_equal(dark, q.pixels[2]*);
+            return .ok;
+        }
+    }
+    return .{ .err = .{ .std = testing.fail() } };
+};
+
+test_pointed_out := proc() -> Result(Error) {
+    x := [0.0, 10.0];
+    d := try drawn(.{ }, proc(p:) {
+        p.line(x&, x&);
+        p.horizontal(4.0, "limit");
+        p.vertical(6.0, "start");
+        p.note(5.0, 5.0, f"the middle: {5}");
+        p.title("A title");
+        p.subtitle("Below it");
+        p.x("across");
+        p.y("up");
+    });
+    defer d.drop();
+    for text: in ["limit"&, "start"&, "the middle: 5"&, "A title"&, "Below it"&, "across"&, "up"&]& { try testing.expect(d.says(text*)) }
+    return .ok;
+};
+
+test_curve := proc() -> Result(Error) {
+    d := try drawn(.{ }, proc(p:) {
+        p.x("", .{ .from = 0, .to = 4.0 });
+        p.curve(proc(x:) -> { return x * x });
+    });
+    defer d.drop();
+    p := d.job*.fig.root?;
+    // every point of it is on the parabola, and the top fits
+    for q: in d.first_line() {
+        (x:, y:) = (p*.sx&.value(f64.from(q*[0])), p*.sy&.value(f64.from(q*[1])));
+        try testing.expect(math.fabs(y - x * x) < 0.05);
+    }
+    try testing.expect(p*.sy.high >= 16.0);
+    return .ok;
+};
+
+test_formula := proc() -> Result(Error) {
+    f := plot.Formula.parse(testing.allocator, "x² + y² = 25"&, []&).ok orelse return .{ .err = .{ .std = testing.fail() } };
+    defer f mut&.drop();
+    d := try drawn(.{ .size = [500.0, 500.0] }, proc(p:) {
+        p.x("", .{ .from = -10.0, .to = 10.0 });
+        p.y("", .{ .from = -10.0, .to = 10.0 });
+        p.formula(f&);
+    });
+    defer d.drop();
+    p := d.job*.fig.root?;
+    n: usize = 0;
+    for c: in d.cmds() {
+        if c*.lines => l: {
+            for q: in d.points(l.first, l.count) {
+                if scene.is_break(q*) { continue }
+                (x:, y:) = (p*.sx&.value(f64.from(q*[0])), p*.sy&.value(f64.from(q*[1])));
+                try testing.expect(math.fabs(math.sqrt(x * x + y * y) - 5.0) < 0.02);
+                n += 1;
+            }
+        }
+    }
+    try testing.expect(n > 50);
+    return .ok;
+};
+
+// The order of calls doesn't matter: an axis set after a line is an axis set before it.
+test_order := proc() -> Result(Error) {
+    x := [1.0, 2.0, 3.0];
+    a := testing.allocator;
+    before := try plot.text(.{ .allocator = a }, proc(p:) {
+        p.y("m", .{ .from = 0 });
+        p.title("one");
+        p.line(x&, x&, "a");
+        p.points(x&, x&, "b");
+    });
+    defer a.free(before);
+    after := try plot.text(.{ .allocator = a }, proc(p:) {
+        p.line(x&, x&, "a");
+        p.points(x&, x&, "b");
+        p.title("one");
+        p.y("m", .{ .from = 0 });
+    });
+    defer a.free(after);
+    try testing.expect_equal_strings(after, before);
+    return .ok;
+};
+
+// A colour belongs to a name, in every plot of a figure.
+test_colors_by_name := proc() -> Result(Error) {
+    x := [1.0, 2.0, 3.0];
+    d := try drawn(.{ }, proc(p:) {
+        p.grid(.{ .columns = 2 });
+        p.plot(proc(q:) {
+            q.line(x&, x&, "a");
+            q.line(x&, x&, "b");
+        });
+        p.plot(proc(q:) { q.line(x&, x&, "b") });
+    });
+    defer d.drop();
+    of_b: usize = 0;
+    for c: in d.cmds() {
+        if c*.lines => l: and l.count == 3 and l.color == SECOND { of_b += 1 }
+    }
+    try testing.expect_equal(2, of_b);
+    return .ok;
+};
+
+// A logarithmic axis may be named before its marks or after them: the range
+// and what is said of the values without a place are the same.
+test_logarithmic_later := proc() -> Result(Error) {
+    x := [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    y := [0.0, 0.5, -3.0, 20.0, f64.nan, 0.0];
+    places: [2][2]f32 = undefined;
+    for first: in [true, false]&, place: in places mut& {
+        d := try drawn(.{ }, proc(p:) {
+            if first* { p.y("", .{ .scale = .log }) }
+            p.line(x&, y&, "line");
+            p.points(x&, y&, "points");
+            p.area(x&, y&, "area");
+            p.curve(proc(v:) -> { return v * v }, "curve");
+            if !first* { p.y("", .{ .scale = .log }) }
+        });
+        defer d.drop();
+        try testing.expect(d.says("9 values of 0 or less left out: a logarithmic axis has no place for them"&));
+        try testing.expect(d.at(2.0, 0.5)[1] < d.plane().y + d.plane().h);
+        place* = d.at(2.0, 0.5);
+    }
+    try near(places[0], places[1]);
+    return .ok;
+};

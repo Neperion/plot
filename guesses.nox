@@ -1,0 +1,251 @@
+// What people look for in plot under other names, from matplotlib, seaborn,
+// Plotly, Makie, ggplot2, gnuplot, MATLAB and Desmos: what the compiler
+// answers when a name isn't there. Nox's docs/reference/libraries.md tells
+// how it is read.
+guesses := [
+    .{
+        .of = "plot",
+        .words = "figure subplots Figure plot line scatter curve bar bars hist histogram title xlabel plt",
+        .note = "a plot is a procedure that says what is in it: `try plot.save(\"waves.svg\"&, .{ }, proc(p:) { p.line(x, y, \"name\") });`",
+    },
+    .{
+        .of = "plot",
+        .words = "save_png write_png save_svg write_svg savefig print export_image write",
+        .note = "the file's name says its kind: `try plot.save(\"waves.png\"&, .{ }, proc(p:) { p.line(x, y, \"name\") });`",
+    },
+    .{
+        .of = "plot",
+        .words = "view View window interactive display open app show ImPlot BeginPlot",
+        .note = "windows are in the package's file plot_ui, imported beside plot (plot's README.md shows how): `plot_ui.show` opens one with a plot, and `plot_ui.view` is a plot among other widgets",
+    },
+    .{
+        .of = "plot_ui",
+        .words = "save picture text Plot Options Sheet Formula line Axis",
+        .note = "what isn't about windows is in `plot := import(\"plot\");`",
+    },
+    .{
+        .of = "plot",
+        .words = "animate animation FuncAnimation Observable record film",
+        .note = "a plot moves when it asks for the time, `t := p.seconds();`, in a window or a page",
+    },
+    .{
+        .of = "plot",
+        .words = "linspace arange range evenly",
+        .note = "even steps are `plot.every(0.1)`, and a function needs no places: `p.curve(proc(x:) -> { return x * x }, \"parabola\")`",
+    },
+    .{
+        .of = "plot",
+        .words = "expression equation parse read_formula eval latex Calculator",
+        .note = "a formula that someone typed is read by `plot.Formula.parse(a, text)`; `plot.Sheet` holds many, with their letters as sliders",
+    },
+    .{
+        .of = "plot",
+        .words = "style dark_mode dark dark_background set_theme use rcParams",
+        .note = "dark paper is `.{ .theme = plot.DARK }` in the options of `plot.save`",
+    },
+    .{
+        .of = "plot.Options",
+        .words = "width height figsize resolution",
+        .note = "the size is `.size = [720.0, 440.0]`, in points",
+    },
+    .{
+        .of = "plot.Options",
+        .words = "dpi ppi pixels px_per_unit",
+        .note = "a PNG has `.scale = 2.0` pixels for each point",
+    },
+    .{
+        .of = "plot.Options",
+        .words = "dark style template background transparent",
+        .note = "the colours are `.theme = plot.DARK`, or a `plot.Theme` of your own",
+    },
+    .{
+        .of = "plot.Options",
+        .words = "threads parallel workers",
+        .note = "`plot.save` starts threads by itself; `.pool = pool` gives it those of a `std.jobs.Pool`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "plot_line lines lineplot line_plot PlotLine geom_line stroke",
+        .note = "a line through values is `p.line(x, y, \"name\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "scatter scatterplot dots markers point geom_point PlotScatter",
+        .note = "points are `p.points(x, y, \"name\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "function func fplot draw_function plot_function graph",
+        .note = "a function is `p.curve(proc(x:) -> { return x * x }, \"parabola\")`; a formula that someone typed is `p.formula(f&)`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "barplot column columns bar_chart barchart geom_bar geom_col PlotBars",
+        .note = "bars are `p.bars(names, values, \"name\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "barh hbar horizontal_bars",
+        .note = "lying bars are `p.bars(names, values, \"name\", .{ .across = true })`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "hist histplot geom_histogram density distribution kde bins",
+        .note = "how numbers are spread is `p.histogram(values, \"name\")`, and their density `p.histogram(values, \"name\", .{ .share = true })`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "imshow heat pcolormesh pcolor matshow image color_map colormesh",
+        .note = "a table of numbers as colours is `p.heatmap(values, columns, \"name\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "errorbar error_bars errorbars rangebars",
+        .note = "error bars are `p.errors(x, y, error, \"name\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "fill_between fill ribbon shade geom_ribbon stackplot",
+        .note = "what lies between two lines is `p.band(x, low, high, \"name\")`, and below one `p.area(x, y, \"name\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "axhline hline hlines yline abline",
+        .note = "a line across is `p.horizontal(21.0, \"the room\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "axvline vline vlines xline",
+        .note = "a line from top to bottom is `p.vertical(3.0, \"the start\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "annotate annotation text label",
+        .note = "words at a place are `p.note(x, y, \"text\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "xlabel set_xlabel x_label xaxis x_axis",
+        .note = "the name of the axis is `p.x(\"minutes\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "ylabel set_ylabel y_label yaxis y_axis",
+        .note = "the name of the axis is `p.y(\"speed\")`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "xlim set_xlim xrange x_range",
+        .note = "the range of the axis is `p.x(\"minutes\", .{ .from = 0, .to = 60 })`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "ylim set_ylim yrange y_range",
+        .note = "the range of the axis is `p.y(\"speed\", .{ .from = 0, .to = 100 })`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "log loglog semilogy semilogx xscale yscale set_yscale set_xscale",
+        .note = "a logarithmic axis is `p.y(\"error\", .{ .scale = .log })`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "xticks yticks set_xticks set_yticks",
+        .note = "plot chooses the ticks; `p.x(\"angle\", .{ .ticks = .pi })` has them in parts of pi",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "twinx twiny secondary_y second_axis y2",
+        .note = "plot has no second axis, because its scale would be chosen at will: put two plots below each other with `p.grid(.{ .columns = 1, .same_x = true })`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "axis_equal set_aspect equal aspect axis",
+        .note = "circles are round with `p.same_scale()`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "subplot subplots add_subplot facet facet_wrap layout cell",
+        .note = "several plots are `p.grid(.{ .columns = 2 })`, then `p.plot(proc(q:) { q.line(x, y, \"name\") })` for each",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "time t now frame animate elapsed",
+        .note = "the time of a plot that moves is `t := p.seconds();`",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "drag draggable drag_point DragPoint movable",
+        .note = "a point that can be dragged is `p.handle(point mut&, \"name\")`, with `point: [2]f64` in your program",
+    },
+    .{
+        .of = "plot.Plot",
+        .words = "color set_color colour",
+        .note = "each mark takes its colour last: `p.line(x, y, \"name\", .{ .color = plot.rgb(0x257de0) })`",
+    },
+    .{
+        .of = "plot.LineLook",
+        .words = "linestyle dash dotted style",
+        .note = "a dashed line is `.dashed = true`",
+    },
+    .{
+        .of = "plot.LineLook",
+        .words = "linewidth lw thickness size",
+        .note = "the width of the line is `.width = 3.0`, in points",
+    },
+    .{
+        .of = "plot.LineLook",
+        .words = "alpha",
+        .note = "it is `.opacity = 0.5`",
+    },
+    .{
+        .of = "plot.PointLook",
+        .words = "marker symbol markerstyle",
+        .note = "the shape of the points is `.shape = .square`",
+    },
+    .{
+        .of = "plot.PointLook",
+        .words = "radius markersize s",
+        .note = "the radius of the points is `.size = 5.0`",
+    },
+    .{
+        .of = "plot.PointLook",
+        .words = "c values colors cmap color_map colormap",
+        .note = "a colour for each point by a number is `.color_by = z`, and its colours `.map = .diverging`",
+    },
+    .{
+        .of = "plot.PointLook",
+        .words = "alpha",
+        .note = "it is `.opacity = 0.5`",
+    },
+    .{
+        .of = "plot.HeatLook",
+        .words = "cmap colormap colors color_map",
+        .note = "the colours are `.map = .diverging`, or `.sequential`",
+    },
+    .{
+        .of = "plot.HeatLook",
+        .words = "vmin min low",
+        .note = "the number at the start of the colours is `.from = 0.0`",
+    },
+    .{
+        .of = "plot.HeatLook",
+        .words = "vmax max high",
+        .note = "the number at the end of the colours is `.to = 1.0`",
+    },
+    .{
+        .of = "plot.HeatLook",
+        .words = "extent bounds",
+        .note = "where the table lies is `.x = .{ .from = -6.0, .to = 6.0 }` and `.y = .{ .from = 0.0, .to = 1.0 }`",
+    },
+    .{
+        .of = "plot.Axis",
+        .words = "min low start limits lim domain",
+        .note = "the range is `.from = 0` and `.to = 100`",
+    },
+    .{
+        .of = "plot.Axis",
+        .words = "log logarithmic type",
+        .note = "a logarithmic axis is `.scale = .log`",
+    },
+];

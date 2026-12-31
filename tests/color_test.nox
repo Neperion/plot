@@ -1,0 +1,87 @@
+// The colours that tell series apart do so for everyone, on both papers.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+testing := std.testing;
+Error := std.Error;
+plot := import("../plot.nox");
+color := import("../plot/color.nox");
+Color := plot.Color;
+
+linear := proc(v: u8) -> f64 {
+    c := f64.from(v) / 255.0;
+    return c / 12.92 if c <= 0.04045 else math.pow((c + 0.055) / 1.055, 2.4);
+};
+
+// How a person sees a colour who has no red (or no green) cones: the matrices
+// of Machado, Oliveira and Fernandes, 2009, for severity 1.
+Eyes := union { all:, no_red:, no_green: };
+
+seen := proc(c: Color, eyes: Eyes) -> [3]f64 {
+    (r:, g:, b:) = (linear(c.r), linear(c.g), linear(c.b));
+    m: [9]f64 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    if eyes == .no_red { m = [0.152286, 1.052583, -0.204868, 0.114503, 0.786281, 0.099216, -0.003882, -0.048116, 1.051998] }
+    if eyes == .no_green { m = [0.367322, 0.860646, -0.227968, 0.280085, 0.672501, 0.047413, -0.01182, 0.04294, 0.968881] }
+    out: [3]f64 = undefined;
+    for i: in 0..3 { out[i] = math.clamp(m[3 * i] * r + m[3 * i + 1] * g + m[3 * i + 2] * b, 0.0, 1.0) }
+    return out;
+};
+
+// The distance of two colours in OKLab, times 100.
+apart := proc(p: Color, q: Color, eyes: Eyes) -> f64 {
+    lab := proc(c: [3]f64) -> [3]f64 {
+        l := math.cbrt(0.4122214708 * c[0] + 0.5363325363 * c[1] + 0.0514459929 * c[2]);
+        m := math.cbrt(0.2119034982 * c[0] + 0.6806995451 * c[1] + 0.1073969566 * c[2]);
+        s := math.cbrt(0.0883024619 * c[0] + 0.2817188376 * c[1] + 0.6299787005 * c[2]);
+        return [0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s, 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s];
+    };
+    (a:, b:) = (lab(seen(p, eyes)), lab(seen(q, eyes)));
+    return 100.0 * math.sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+};
+
+light := proc(c: Color) -> f64 { return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b) };
+
+contrast := proc(p: Color, q: Color) -> f64 {
+    (a:, b:) = (light(p), light(q));
+    return (math.max(a, b) + 0.05) / (math.min(a, b) + 0.05);
+};
+
+test_neighbours := proc() -> Result(Error) {
+    for t: in [plot.LIGHT, plot.DARK]& {
+        for i: in 0..7 {
+            try testing.expect(apart(t*.series[i], t*.series[i + 1], .all) >= 15.0);
+            try testing.expect(apart(t*.series[i], t*.series[i + 1], .no_red) >= 8.0);
+            try testing.expect(apart(t*.series[i], t*.series[i + 1], .no_green) >= 8.0);
+        }
+    }
+    return .ok;
+};
+
+test_texts_can_be_read := proc() -> Result(Error) {
+    for t: in [plot.LIGHT, plot.DARK]& {
+        try testing.expect(contrast(t*.ink, t*.paper) >= 7.0);
+        try testing.expect(contrast(t*.muted, t*.paper) >= 4.5);
+        // (marks are larger than letters)
+        for c: in t*.series& { try testing.expect(contrast(c*, t*.paper) >= 1.9) }
+    }
+    return .ok;
+};
+
+// More is always darker on white paper, and lighter on dark paper, so a map
+// can be read without its colours.
+test_maps_in_grey := proc() -> Result(Error) {
+    for (t:, way:) in [(plot.LIGHT, -1.0), (plot.DARK, 1.0)] {
+        for steps: in [t.ramp&[..], t.below&[..], t.above&[..]]& {
+            for i: in 1..steps*.len { try testing.expect((light(steps*[i]*) - light(steps*[i - 1]*)) * way > 0.0) }
+        }
+    }
+    return .ok;
+};
+
+test_opacity := proc() -> Result(Error) {
+    half := color.fade(plot.rgb(0xff0000), 0.5);
+    try testing.expect_equal(128, half.a);
+    pink := color.over(half, plot.rgb(0xffffff));
+    try testing.expect_equal(pink, Color{ .r = 255, .g = 127, .b = 127, .a = 255 });
+    return .ok;
+};

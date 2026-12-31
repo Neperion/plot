@@ -1,0 +1,32 @@
+// A window with a plot in it: drag it, turn the wheel, point at a line, click
+// on a name.
+//
+//     nox run examples/window.nox
+std := import("std.nox");
+using std.prelude;
+ui := import("ui");
+plot := import("../plot.nox");
+plot_ui := import("../plot_ui.nox");
+
+STEPS := 5000;
+
+Walks := struct { places: [3][STEPS]f32 };
+
+main := proc() -> Result(ui.MediaError) {
+    static walks: Walks = undefined;
+    numbers := std.random.Xoshiro256.new(5);
+    r := numbers mut&.random();
+    for places: in walks.places mut& {
+        at: f32 = 0.0;
+        for p: in places {
+            p* = at;
+            at += r.float(f32) - 0.5;
+        }
+    }
+    return plot_ui.show(.{ .title = "Three walks"&, .size = [900, 560] }, walks mut&, proc(w:, p:) {
+        p.title("Three walks, each step to one side or the other");
+        p.x("steps");
+        p.y("place");
+        for places: in w*.places&, i: in 1.. { p.line(plot.every(1.0), places, f"walk {i}") }
+    });
+};

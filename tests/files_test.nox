@@ -1,0 +1,221 @@
+// Files and pictures: the same whatever the number of threads, whole when
+// memory runs short, and readable by others.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+testing := std.testing;
+plot := import("../plot.nox");
+image := import("codec/image.nox");
+show := import("drawn.nox");
+Error := show.Error;
+
+all_marks := proc(p: *mut plot.Plot) {
+    x := [1.0, 2.0, 3.0, 4.0];
+    y := [2.0, 1.0, 4.0, 3.0];
+    p.title("Everything & <more>");
+    p.grid(.{ .columns = 2 });
+    p.plot(proc(q:) {
+        q.x("time (s)");
+        q.y("height");
+        q.line(x&, y&, "line");
+        q.line(x&, y&, "dashed", .{ .dashed = true });
+        q.points(x&, y&, "points", .{ .color_by = y& });
+        q.area(x&, y&, "area");
+        q.note(2.0, 1.0, "lowest");
+        q.horizontal(3.0, "limit");
+    });
+    p.plot(proc(q:) {
+        q.bars(["a"&, "b"&, "c"&, "d"&]&, y&, "bars", .{ .values = true });
+    });
+    p.plot(proc(q:) {
+        q.histogram(y&, "histogram");
+        q.curve(proc(v:) -> { return math.sin(v) }, "sine");
+    });
+    p.plot(proc(q:) {
+        q.heatmap(y&, 2, "heat");
+        q.errors(x&, y&, x&, "errors");
+    });
+};
+
+test_no_memory := proc() -> Result(Error) {
+    try show.short_of_memory(all_marks);
+    try show.short_of_memory(proc(p:) { p.title("Text") }, .{ .letters = .text });
+    return .ok;
+};
+
+test_no_memory_for_a_picture := proc() -> Result(Error) {
+    x := [1.0, 2.0, 4.0];
+    try testing.run_out_of_memory(proc(a:) -> {
+        made := plot.picture(.{ .size = [200.0, 120.0], .scale = 1.0, .allocator = a }, proc(p:) {
+            p.line(x&, x&, "one");
+            p.histogram(x&, "two");
+        });
+        if made.err => e: {
+            if e == .out_of_memory { return .{ .err = .{ .alloc = .out_of_memory } } }
+            return .{ .err = testing.fail() };
+        }
+        made.ok mut&.drop(a);
+        return .ok;
+    });
+    return .ok;
+};
+
+// A long wave, with noise and gaps.
+LONG := 300000;
+
+test_same_with_threads := proc() -> Result(Error) {
+    a := testing.allocator;
+    x := try a.alloc(f64, LONG);
+    defer a.free(x);
+    y := try a.alloc(f64, LONG);
+    defer a.free(y);
+    random := std.random.Xoshiro256.new(3);
+    r := random mut&.random();
+    for v: in x, w: in y, i: usize in 0.. {
+        v* = f64.from(i) * 0.001;
+        w* = math.sin(v*) + r.float(f64) * 0.1 if i % 50000 > 20 else f64.nan;
+    }
+    draw := proc(threads: usize) -> Result(Error, image.Image) {
+        pool := try std.jobs.Pool.start(a, .{ .threads = threads });
+        defer pool.stop();
+        return .{ .ok = try plot.picture(.{ .size = [600.0, 400.0], .allocator = a, .pool = pool }, proc(p:) {
+            p.grid(.{ .columns = 2 });
+            p.plot(proc(q:) { q.line(x, y) });
+            p.plot(proc(q:) { q.points(x, y) });
+            p.plot(proc(q:) { q.histogram(y) });
+            p.plot(proc(q:) { q.heatmap(y, 500) });
+        }) };
+    };
+    one := try draw(1);
+    defer one mut&.drop(a);
+    for n: in [2, 7]& {
+        many := try draw(usize.from(n*));
+        defer many mut&.drop(a);
+        for p: in one.pixels, q: in many.pixels { try testing.expect(p* == q*) }
+    }
+    return .ok;
+};
+
+// A long line is drawn from the lowest and the highest value of each column
+// of pixels: that is the picture that all its values give.
+test_long_line_is_whole := proc() -> Result(Error) {
+    a := testing.allocator;
+    N := 40000;
+    y := try a.alloc(f64, N);
+    defer a.free(y);
+    for v: in y, i: usize in 0.. { v* = math.sin(f64.from(i) * 0.37) * f64.from(i % 977) }
+    y[12345]* = 5000.0;
+    pic := try plot.picture(.{ .size = [400.0, 300.0], .scale = 1.0, .allocator = a }, proc(p:) {
+        p.y("", .{ .ticks = .none });
+        p.line(plot.every(1.0), y);
+    });
+    defer pic mut&.drop(a);
+    // the one value that stands out is seen, in its place
+    d := try show.drawn(.{ .size = [400.0, 300.0], .scale = 1.0 }, proc(p:) {
+        p.y("", .{ .ticks = .none });
+        p.line(plot.every(1.0), y);
+    });
+    defer d.drop();
+    top := d.at(12345.0, 4000.0);
+    c := pic.pixels[usize.from(top[1]) * 400 + usize.from(top[0])]*;
+    try testing.expect(c != plot.LIGHT.paper);
+    return .ok;
+};
+
+// Reads the SVG as an XML reader would: every element ends, no name or text
+// breaks out of its place, and no number is one that isn't.
+test_svg := proc() -> Result(Error) {
+    a := testing.allocator;
+    for letters: in [plot.Options{ .letters = .outlines }, plot.Options{ .letters = .text }]& {
+        o := letters*;
+        o.allocator = a;
+        made := try plot.text(o, all_marks);
+        defer a.free(made);
+        text: *[]u8 = made;
+        try testing.expect(text.starts_with("<svg"&) or text.starts_with("<?xml"&));
+        open := List(*[]u8){ };
+        defer open mut&.drop(a);
+        at: usize = 0;
+        while at < text.len {
+            c := text[at]*;
+            if c == '&' {
+                rest := text[at..];
+                try testing.expect(rest.starts_with("&amp;"&) or rest.starts_with("&lt;"&) or rest.starts_with("&gt;"&) or rest.starts_with("&quot;"&) or rest.starts_with("&#"&));
+            }
+            if c != '<' {
+                at += 1;
+                continue;
+            }
+            end := at + 1;
+            quoted := false;
+            while end < text.len and (quoted or text[end]* != '>') {
+                if text[end]* == '"' { quoted = !quoted }
+                try testing.expect(text[end]* != '<');
+                end += 1;
+            }
+            try testing.expect(end < text.len);
+            tag := text[at + 1..end];
+            n: usize = 0;
+            while n < tag.len and tag[n]* != ' ' { n += 1 }
+            if tag[0]* == '/' {
+                try testing.expect(open.elems.len > 0);
+                last := open mut&.pop()? orelse return .{ .err = .{ .std = testing.fail() } };
+                try testing.expect_equal_strings(last, tag[1..n]);
+            } else if tag[tag.len - 1]* != '/' and tag[0]* != '?' and tag[0]* != '!' {
+                try open mut&.append(a, tag[0..n]);
+            }
+            at = end + 1;
+        }
+        try testing.expect_equal(0, open.elems.len);
+        for bad: in ["NaN"&, "nan"&, "inf\""&, "<more>"&]& { try testing.expect(text.index_of(bad*) == null) }
+    }
+    return .ok;
+};
+
+test_png_is_the_picture := proc() -> Result(Error) {
+    a := testing.allocator;
+    x := [1.0, 2.0, 4.0];
+    body := proc(p: *mut plot.Plot) { p.line(x&, x&) };
+    pic := try plot.picture(.{ .size = [200.0, 120.0], .allocator = a }, body);
+    defer pic mut&.drop(a);
+    try testing.expect(pic.width == 400 and pic.height == 240);
+    try testing.expect_equal(plot.LIGHT.paper, pic.pixels[0]*);
+    io := std.Stream.blocking();
+    dir := try std.fs.TempDir.create(io, a);
+    defer dir mut&.drop(io, a);
+    path := try dir&.join(a, "a.png"&);
+    defer a.free(path);
+    try plot.save(path, .{ .size = [200.0, 120.0], .allocator = a }, body);
+    bytes := try std.fs.read_file(io, a, path);
+    defer a.free(bytes);
+    back := image.decode(a, bytes).ok orelse return .{ .err = .{ .std = testing.fail() } };
+    defer back mut&.drop(a);
+    for p: in pic.pixels, q: in back.pixels { try testing.expect(p* == q*) }
+    return .ok;
+};
+
+// A line straight up has a quicker way: the same picture as that of a line
+// that leans by less than can be seen.
+test_upright := proc() -> Result(Error) {
+    for width: in [0.4, 1.0, 2.0, 3.3, 9.0]& {
+        for scale: in [1.0, 2.0]& {
+            pictures: [2]image.Image = undefined;
+            for lean: in [0.0, 1.0e-4]&, pic: in pictures mut& {
+                pic* = try plot.picture(.{ .size = [120.0, 90.0], .scale = f32.from(scale*), .allocator = testing.allocator }, proc(p:) {
+                    p.x("", .{ .from = 0, .to = 3 });
+                    p.y("", .{ .from = 0, .to = 3 });
+                    for at: in [0.5, 1.2, 1.55, 2.1]&, i: in 1.. {
+                        p.line([at*, at* + lean*]&, [0.3, 0.3 + 0.6 * f64.from(i)]&, "", .{ .width = f32.from(width*) });
+                    }
+                });
+            }
+            defer for pic: in pictures mut& { pic.drop(testing.allocator) };
+            most: i32 = 0;
+            for a: in pictures[0].pixels, b: in pictures[1].pixels {
+                for d: in [i32.from(a*.r) - i32.from(b*.r), i32.from(a*.g) - i32.from(b*.g), i32.from(a*.b) - i32.from(b*.b)]& { most = std.math.max(most, std.math.abs(d*)) }
+            }
+            try testing.expect(most <= 3);
+        }
+    }
+    return .ok;
+};

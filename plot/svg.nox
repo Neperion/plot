@@ -1,0 +1,352 @@
+// A scene as SVG: sharp at any size, small, and without outside parts.
+//
+// Letters are written as outlines, each shape once, so the file looks the
+// same where the font isn't installed; `letters = .text` keeps them as text
+// that can be selected and edited, in a font that the reader's computer has.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+image := import("codec/image.nox");
+text := import("media/text.nox");
+scene := import("scene.nox");
+color := import("color.nox");
+lettering := import("lettering.nox");
+errors := import("errors.nox");
+Error := errors.Error;
+Color := color.Color;
+
+export { Letters, write }
+
+Letters := union { outlines:, text: };
+
+Out := struct { a: Allocator, s: String = .{ }, failed: bool = false };
+
+Out.put := proc(this: *mut Self, f: Format) {
+    if this*.s mut&.print(this*.a, f) == .err { this*.failed = true }
+};
+
+// A coordinate, to a hundredth: `12.3`, `0`, `-4.05`.
+Out.number := proc(this: *mut Self, v: f32) {
+    n := i64.from(math.round(math.clamp(f64.from(v), -1.0e9, 1.0e9) * 100.0));
+    if n < 0 { this.put("-") }
+    m := u64.from(math.abs(n));
+    this.put(f"{m / 100}");
+    rest := m % 100;
+    if rest == 0 { return }
+    if rest % 10 == 0 {
+        this.put(f".{rest / 10}");
+    } else {
+        this.put(f".{rest#02}");
+    }
+};
+
+Out.pair := proc(this: *mut Self, p: [2]f32) {
+    this.number(p[0]);
+    this.put(" ");
+    this.number(p[1]);
+};
+
+// ` fill="#257de0"`, with its opacity where it has one.
+Out.paint := proc(this: *mut Self, what: *str, c: Color) {
+    this.put(f" {what}=\"#{c.r#02x}{c.g#02x}{c.b#02x}\"");
+    if c.a < 255 {
+        this.put(f" {what}-opacity=\"");
+        this.number(f32.from(c.a) / 255.0);
+        this.put("\"");
+    }
+};
+
+Out.escaped := proc(this: *mut Self, bytes: *str) {
+    from: usize = 0;
+    raw: *[]u8 = bytes;
+    for c: in raw, i: usize in 0.. {
+        name := "&amp;"& if c* == '&' else "&lt;"& if c* == '<' else "&gt;"& if c* == '>' else "&quot;"& if c* == '"' else ""&;
+        // (what XML can't hold at all is left out)
+        if name.len == 0 and (c* >= 32 or c* == '\n' or c* == '\t') { continue }
+        this.put(f"{raw[from..i]#s}{name}");
+        from = i + 1;
+    }
+    this.put(f"{raw[from..]#s}");
+};
+
+// The whole file, in memory of `a`.
+write := proc(a: Allocator, s: *scene.Scene, fonts: *lettering.Fonts, letters: Letters) -> Result(Error, *mut []u8) {
+    o := Out{ .a = a };
+    out := o mut&;
+    out.put(f"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{s*.size[0]}\" height=\"{s*.size[1]}\" viewBox=\"0 0 {s*.size[0]} {s*.size[1]}\" role=\"img\">\n");
+    if s*.title.len > 0 {
+        out.put("<title>");
+        out.escaped(s*.title);
+        out.put("</title>\n");
+    }
+    if letters == .outlines { try out.glyphs(s, fonts) }
+    if s*.paper.a > 0 {
+        out.put("<rect width=\"100%\" height=\"100%\"");
+        out.paint("fill"&, s*.paper);
+        out.put("/>\n");
+    }
+    clipped := false;
+    clips: usize = 0;
+    for c: in s*.cmds.elems {
+        switch c* {
+            .clip => r: do {
+                if clipped { out.put("</g>\n") }
+                clipped = false;
+                if r? => b: {
+                    out.put(f"<clipPath id=\"c{clips}\"><rect");
+                    out.box(b);
+                    out.put(f"/></clipPath>\n<g clip-path=\"url(#c{clips})\">\n");
+                    clips += 1;
+                    clipped = true;
+                }
+            }
+            .lines => l: do {
+                out.put("<path d=\"");
+                out.outline(s*.points.elems[l.first..l.first + l.count], false);
+                out.put("\" fill=\"none\"");
+                out.paint("stroke"&, l.color);
+                out.put(" stroke-width=\"");
+                out.number(l.width);
+                out.put("\" stroke-linejoin=\"round\" stroke-linecap=\"round\"");
+                if l.dash > 0.0 { out.put(f" stroke-dasharray=\"{l.dash}\"") }
+                out.put("/>\n");
+            }
+            .area => l: do {
+                out.put("<path d=\"");
+                out.outline(s*.points.elems[l.first..l.first + l.count], true);
+                out.put("\"");
+                out.paint("fill"&, l.color);
+                out.put("/>\n");
+            }
+            .rule => r: do {
+                out.put("<path d=\"M");
+                out.pair(r.a);
+                out.put("L");
+                out.pair(r.b);
+                out.put("\" shape-rendering=\"crispEdges\"");
+                out.paint("stroke"&, r.color);
+                out.put(" stroke-width=\"");
+                out.number(r.width);
+                out.put("\"/>\n");
+            }
+            .box => b: do {
+                corners: [28][2]f32 = undefined;
+                if b.radius <= 0.0 or b.round == .none {
+                    out.put("<rect");
+                    out.box(b.at);
+                } else {
+                    n := scene.corners(b.at, b.radius, b.round, corners mut&);
+                    out.put("<path d=\"");
+                    out.outline(corners[0..n]&, true);
+                    out.put("\"");
+                }
+                out.paint("fill"&, b.color);
+                out.put("/>\n");
+            }
+            .marks => m: do { out.marks(s*.points.elems[m.first..m.first + m.count], m.color, m.radius, m.shape, m.ring, m.ring_width) }
+            .picture => p: do {
+                if p.width == 0 or p.height == 0 { continue }
+                pic := image.Image{ .width = u32.from(p.width), .height = u32.from(p.height), .pixels = p.pixels };
+                png := image.png.encode(a, pic&);
+                if png.err => e: { return .{ .err = errors.of_image(e) } }
+                out.put("<image");
+                out.box(p.at);
+                out.put(" preserveAspectRatio=\"none\"");
+                if !p.smooth { out.put(" style=\"image-rendering:pixelated\"") }
+                out.put(" href=\"data:image/png;base64,");
+                room := try a.alloc(u8, std.base64.standard.encoded_length(png.ok.len));
+                out.put(f"{std.base64.standard.encode(room, png.ok)#s}");
+                out.put("\"/>\n");
+            }
+            .text => t: do {
+                if letters == .outlines { out.letters(fonts, t) } else { out.text(t) }
+            }
+        }
+    }
+    if clipped { out.put("</g>\n") }
+    out.put("</svg>\n");
+    if o.failed { return .{ .err = .out_of_memory } }
+    done: *mut []u8 = (try o.s mut&.to_owned_str(a)).bytes_unchecked();
+    return .{ .ok = done };
+};
+
+Out.box := proc(this: *mut Self, b: scene.Rect) {
+    this.put(" x=\"");
+    this.number(b.x);
+    this.put("\" y=\"");
+    this.number(b.y);
+    this.put("\" width=\"");
+    this.number(b.w);
+    this.put("\" height=\"");
+    this.number(b.h);
+    this.put("\"");
+};
+
+Out.outline := proc(this: *mut Self, points: *[][2]f32, closed: bool) {
+    begun := false;
+    for p: in points, i: usize in 0.. {
+        if scene.is_break(p*) {
+            if begun and closed { this.put("Z") }
+            begun = false;
+            continue;
+        }
+        // (a point alone is a line to itself: a dot)
+        alone := !begun and (i + 1 == points.len or scene.is_break(points[i + 1]*));
+        this.put("L" if begun else "M");
+        this.pair(p*);
+        if alone and !closed { this.put("h0") }
+        begun = true;
+    }
+    if begun and closed { this.put("Z") }
+};
+
+Out.marks := proc(this: *mut Self, points: *[][2]f32, c: Color, radius: f32, shape: scene.Shape, ring: Color, ring_width: f32) {
+    // one group with what they share
+    this.put("<g");
+    this.paint("fill"&, c);
+    if ring_width > 0.0 {
+        this.paint("stroke"&, ring);
+        this.put(" paint-order=\"stroke\" stroke-width=\"");
+        this.number(ring_width * 2.0);
+        this.put("\"");
+    }
+    this.put(">\n");
+    r := radius;
+    for p: in points {
+        if scene.is_break(p*) { continue }
+        if shape == .circle {
+            this.put("<circle cx=\"");
+            this.number(p*[0]);
+            this.put("\" cy=\"");
+            this.number(p*[1]);
+            this.put("\" r=\"");
+            this.number(r);
+            this.put("\"/>\n");
+            continue;
+        }
+        this.put("<path d=\"M");
+        q := r * 0.89 if shape == .square else r * 1.22;
+        switch shape {
+            .square, .circle do {
+                this.pair([p*[0] - q, p*[1] - q]);
+                this.put(f"h{q * 2.0}v{q * 2.0}h{-q * 2.0}z");
+            }
+            .diamond do {
+                this.pair([p*[0], p*[1] - q]);
+                this.put(f"l{q} {q}l{-q} {q}l{-q} {-q}z");
+            }
+            .triangle do {
+                this.pair([p*[0], p*[1] - r * 1.2]);
+                this.put(f"l{r * 1.08} {r * 1.9}h{r * -2.16}z");
+            }
+            .cross do {
+                (l:, t:) = (r * 0.95, r * 0.28);
+                this.pair([p*[0] - l - t, p*[1] - l + t]);
+                k := l - t;
+                this.put(f"l{t * 2.0} {t * -2.0}l{k} {k}l{k} {-k}l{t * 2.0} {t * 2.0}l{-k} {k}l{k} {k}l{t * -2.0} {t * 2.0}l{-k} {-k}l{-k} {k}l{t * -2.0} {t * -2.0}l{k} {-k}z");
+            }
+        }
+        this.put("\"/>\n");
+    }
+    this.put("</g>\n");
+};
+
+// The outline of every letter that a text of the scene has.
+Out.glyphs := proc(this: *mut Self, s: *scene.Scene, fonts: *lettering.Fonts) -> Result(Error) {
+    a := this*.a;
+    done := HashMap(u32, bool){ };
+    this.put("<defs>\n");
+    for c: in s*.cmds.elems {
+        if c* != .text { continue }
+        t := c*.text;
+        font := fonts.of(t.bold);
+        why: ?Error = null;
+        _ = lettering.letters(font, t.text, t.size, proc(glyph:, _x:) {
+            key := glyph * 2 + (1 if t.bold else 0);
+            if why != null or done&.get(key) != null { return }
+            if done mut&.put(a, key, true) == .err { why = .out_of_memory }
+            outline := font.outline(a, glyph);
+            if outline.err => e: {
+                why = errors.of_font(e);
+                return;
+            }
+            if outline.ok.cmds.len == 0 { return }
+            this.put(f"<path id=\"{name_of(t.bold)}{glyph}\" d=\"");
+            this.glyph(outline.ok.cmds);
+            this.put("\"/>\n");
+        });
+        if why? => e: { return .{ .err = e } }
+    }
+    this.put("</defs>\n");
+    return .ok;
+};
+
+name_of := proc(bold: bool) -> *str { return "b"& if bold else "r"& };
+
+// In the font's own units (whole numbers), y down.
+Out.glyph := proc(this: *mut Self, cmds: *[]text.PathCmd) {
+    to := proc(x: f32, y: f32) -> (i32, i32) { return (i32.from(math.round(x)), i32.from(math.round(-y))) };
+    begun := false;
+    for c: in cmds {
+        switch c* {
+            .move => p: do {
+                (x:, y:) = to(p[0], p[1]);
+                this.put(f"{"Z"& if begun else ""&}M{x} {y}");
+                begun = true;
+            }
+            .line => p: do {
+                (x:, y:) = to(p[0], p[1]);
+                this.put(f"L{x} {y}");
+            }
+            .quad => q: do {
+                (x1:, y1:) = to(q[0], q[1]);
+                (x2:, y2:) = to(q[2], q[3]);
+                this.put(f"Q{x1} {y1} {x2} {y2}");
+            }
+            .cubic => q: do {
+                (x1:, y1:) = to(q[0], q[1]);
+                (x2:, y2:) = to(q[2], q[3]);
+                (x3:, y3:) = to(q[4], q[5]);
+                this.put(f"C{x1} {y1} {x2} {y2} {x3} {y3}");
+            }
+        }
+    }
+    if begun { this.put("Z") }
+};
+
+Out.letters := proc(this: *mut Self, fonts: *lettering.Fonts, t: scene.Text) {
+    font := fonts.of(t.bold);
+    wide := text.width(font, t.size, t.text);
+    x := t.at[0] - (wide if t.anchor == .end else wide * 0.5 if t.anchor == .middle else 0.0);
+    k := font.scale(t.size);
+    this.put("<g role=\"text\" aria-label=\"");
+    this.escaped(t.text);
+    this.put("\"");
+    this.paint("fill"&, t.color);
+    this.put(" transform=\"translate(");
+    this.pair([x, t.at[1]]);
+    this.put(f") scale({k#.5f})\">");
+    _ = lettering.letters(font, t.text, t.size, proc(glyph:, pen:) {
+        // (a space has no outline)
+        if glyph == font.glyph_index(' ') or glyph == font.glyph_index('\u{202f}') { return }
+        this.put(f"<use href=\"#{name_of(t.bold)}{glyph}\"");
+        at := i32.from(math.round(pen / k));
+        if at != 0 { this.put(f" x=\"{at}\"") }
+        this.put("/>");
+    });
+    this.put("</g>\n");
+};
+
+Out.text := proc(this: *mut Self, t: scene.Text) {
+    this.put("<text x=\"");
+    this.number(t.at[0]);
+    this.put("\" y=\"");
+    this.number(t.at[1]);
+    this.put(f"\" font-family=\"Inter, 'Helvetica Neue', Arial, sans-serif\" font-size=\"{t.size}\"");
+    if t.bold { this.put(" font-weight=\"600\"") }
+    if t.anchor != .start { this.put(f" text-anchor=\"{"end"& if t.anchor == .end else "middle"&}\"") }
+    this.paint("fill"&, t.color);
+    this.put(">");
+    this.escaped(t.text);
+    this.put("</text>\n");
+};

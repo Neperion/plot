@@ -1,0 +1,555 @@
+// A scene as a picture, drawn on every core of the processor. No window, no
+// graphics card and no other program is needed.
+//
+// The picture is cut into bands of rows, and each band is drawn by whoever
+// is free. Areas and letters are covered exactly (each edge adds the area it
+// covers, a running sum along the row does the rest: Raph Levien's font-rs).
+// A line covers a pixel by how near it is, the most of all its pieces: where
+// it crosses itself it isn't darker.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+image := import("codec/image.nox");
+text := import("media/text.nox");
+scene := import("scene.nox");
+color := import("color.nox");
+lettering := import("lettering.nox");
+errors := import("errors.nox");
+Error := errors.Error;
+Color := color.Color;
+Pool := std.jobs.Pool;
+
+export { render }
+
+BAND := 32;                      // rows
+MOST := 1 << 28;                 // pixels of a picture
+
+// What the bands draw, in pixels.
+Item := struct {
+    what: What,
+    color: Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    top: f32,                    // the rows it touches
+    bottom: f32,
+    left: f32,
+    right: f32,
+    first: usize = 0,            // its points
+    count: usize = 0,
+    half: f32 = 0.0,             // half a line's width, a marker's radius
+    ring: Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    ring_width: f32 = 0.0,
+    picture: ?usize = null,      // the command it comes from
+};
+
+What := union { area:, lines:, pieces:, dots:, picture:, clip: };
+
+Work := struct {
+    width: usize,
+    height: usize,
+    pixels: *mut []Color,
+    cover: *mut []f32,           // one for each pixel, 0 between items
+    items: *[]Item,
+    points: *[][2]f32,
+    cmds: *[]scene.Cmd,
+};
+
+Builder := struct {
+    a: Allocator,
+    k: f32,                      // pixels for a point of the scene
+    points: List([2]f32) = .{ },
+    items: List(Item) = .{ },
+};
+
+// Draws `s`, `k` pixels for each of its points. The picture is `a`'s; what is
+// needed on the way comes from `s`'s arena.
+render := proc(a: Allocator, s: *scene.Scene, fonts: *lettering.Fonts, k: f32, pool: ?*mut Pool, letters: bool = true) -> Result(Error, image.Image) {
+    (w:, h:) = (math.round(s*.size[0] * k), math.round(s*.size[1] * k));
+    if !(w >= 1.0) or !(h >= 1.0) { return .{ .err = .no_size } }
+    if !(w * h <= f32.from(MOST)) { return .{ .err = .too_large } }
+    (width:, height:) = (usize.from(w), usize.from(h));
+    b := Builder{ .a = s*.a, .k = k };
+    for c: in s*.cmds.elems, i: usize in 0.. {
+        if c* == .text and !letters { continue }
+        try b mut&.add(s, fonts, c, i);
+    }
+    cover := try s*.a.alloc(f32, width * height);
+    std.mem.set(cover, 0.0);
+    pixels := try a.alloc(Color, width * height);
+    std.mem.set(pixels, s*.paper);
+    work := Work{
+        .width = width,
+        .height = height,
+        .pixels = pixels,
+        .cover = cover,
+        .items = b.items.elems,
+        .points = b.points.elems,
+        .cmds = s*.cmds.elems,
+    };
+    bands := (height + BAND - 1) / BAND;
+    if pool? => p: {
+        p.each(bands, 1, draw_bands, work&).ok orelse return .{ .err = .out_of_memory };
+    } else {
+        draw_bands(0, bands, work&);
+    }
+    return .{ .ok = .{ .width = u32.from(width), .height = u32.from(height), .pixels = pixels } };
+};
+
+Builder.item := proc(this: *mut Self, what: What, c: Color, first: usize, grow: f32) -> Result(Error) {
+    it := Item{ .what = what, .color = c, .first = first, .count = this*.points.elems.len - first, .top = f32.inf, .bottom = -f32.inf, .left = f32.inf, .right = -f32.inf };
+    for p: in this*.points.elems[first..] {
+        if scene.is_break(p*) { continue }
+        it.left = math.min(it.left, p*[0]);
+        it.right = math.max(it.right, p*[0]);
+        it.top = math.min(it.top, p*[1]);
+        it.bottom = math.max(it.bottom, p*[1]);
+    }
+    if it.left > it.right { return .ok }
+    it.left -= grow;
+    it.right += grow;
+    it.top -= grow;
+    it.bottom += grow;
+    try this*.items mut&.append(this*.a, it);
+    return .ok;
+};
+
+Builder.last := proc(this: *mut Self) -> *mut Item { return this*.items.elems[this*.items.elems.len - 1] };
+
+Builder.add := proc(this: *mut Self, s: *scene.Scene, fonts: *lettering.Fonts, c: *scene.Cmd, index: usize) -> Result(Error) {
+    k := this*.k;
+    first := this*.points.elems.len;
+    a := this*.a;
+    switch c* {
+        .lines => l: do {
+            half := l.width * k * 0.5;
+            points := s*.points.elems[l.first..l.first + l.count];
+            if l.dash > 0.0 {
+                scene.dashed(points, l.dash, proc(p:, q:) {
+                    // (a dash's round ends stay within it)
+                    _ = this*.points mut&.append(a, [p[0] * k, p[1] * k]);
+                    _ = this*.points mut&.append(a, [q[0] * k, q[1] * k]);
+                });
+                try this.item(.pieces, l.color, first, half + 1.0);
+            } else {
+                for p: in points { try this*.points mut&.append(a, [p*[0] * k, p*[1] * k]) }
+                try this.item(.lines, l.color, first, half + 1.0);
+            }
+            if this*.items.elems.len > 0 { this.last()*.half = half }
+        }
+        .area => l: do {
+            for p: in s*.points.elems[l.first..l.first + l.count] { try this*.points mut&.append(a, [p*[0] * k, p*[1] * k]) }
+            try this.item(.area, l.color, first, 0.0);
+        }
+        .box => b: do {
+            out: [28][2]f32 = undefined;
+            n := scene.corners(b.at, b.radius, b.round, out mut&);
+            for p: in out[0..n]& { try this*.points mut&.append(a, [p*[0] * k, p*[1] * k]) }
+            try this.item(.area, b.color, first, 0.0);
+        }
+        .rule => r: do {
+            // edges on edges of pixels
+            wide := math.max(1.0, math.round(r.width * k));
+            sharp := proc(v: f32, wide: f32) -> f32 { return math.round(v - wide * 0.5) };
+            across := r.a[1] == r.b[1];
+            (x0:, y0:, x1:, y1:) = (r.a[0] * k, r.a[1] * k, r.b[0] * k, r.b[1] * k);
+            if across {
+                y0 = sharp(y0, wide);
+                y1 = y0 + wide;
+                (x0, x1) = (math.round(x0), math.round(x1));
+            } else {
+                x0 = sharp(x0, wide);
+                x1 = x0 + wide;
+                (y0, y1) = (math.round(y0), math.round(y1));
+            }
+            for p: in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]& { try this*.points mut&.append(a, p*) }
+            try this.item(.area, r.color, first, 0.0);
+        }
+        .marks => m: do {
+            at := s*.points.elems[m.first..m.first + m.count];
+            r := m.radius * k;
+            ring := m.ring_width * k;
+            if m.shape == .circle {
+                for p: in at { try this*.points mut&.append(a, [p*[0] * k, p*[1] * k]) }
+                try this.item(.dots, m.color, first, r + ring + 1.0);
+                if this*.items.elems.len > 0 {
+                    it := this.last();
+                    it*.half = r;
+                    it*.ring = m.ring;
+                    it*.ring_width = ring;
+                }
+            } else {
+                for p: in at {
+                    if scene.is_break(p*) { continue }
+                    if ring > 0.0 {
+                        start := this*.points.elems.len;
+                        try this.marker(m.shape, p*[0] * k, p*[1] * k, r + ring * 1.5);
+                        try this.item(.area, m.ring, start, 0.0);
+                    }
+                    start := this*.points.elems.len;
+                    try this.marker(m.shape, p*[0] * k, p*[1] * k, r);
+                    try this.item(.area, m.color, start, 0.0);
+                }
+            }
+        }
+        .picture => p: do {
+            try this*.items mut&.append(a, .{
+                .what = .picture,
+                .left = p.at.x * k,
+                .top = p.at.y * k,
+                .right = (p.at.x + p.at.w) * k,
+                .bottom = (p.at.y + p.at.h) * k,
+                .picture = index,
+            });
+        }
+        .clip => r: do {
+            box := r? orelse scene.Rect{ .w = s*.size[0], .h = s*.size[1] };
+            try this*.items mut&.append(a, .{
+                .what = .clip,
+                .left = math.round(box.x * k),
+                .top = math.round(box.y * k),
+                .right = math.round((box.x + box.w) * k),
+                .bottom = math.round((box.y + box.h) * k),
+            });
+        }
+        .text => t: do { try this.letters(fonts, t) }
+    }
+    return .ok;
+};
+
+Builder.marker := proc(this: *mut Self, shape: scene.Shape, x: f32, y: f32, r: f32) -> Result(Error) {
+    a := this*.a;
+    put := this*.points mut&;
+    switch shape {
+        .square, .circle do {
+            q := r * 0.89;
+            for p: in [[x - q, y - q], [x + q, y - q], [x + q, y + q], [x - q, y + q]]& { try put.append(a, p*) }
+        }
+        .triangle do {
+            for p: in [[x, y - r * 1.2], [x + r * 1.08, y + r * 0.7], [x - r * 1.08, y + r * 0.7]]& { try put.append(a, p*) }
+        }
+        .diamond do {
+            q := r * 1.22;
+            for p: in [[x, y - q], [x + q, y], [x, y + q], [x - q, y]]& { try put.append(a, p*) }
+        }
+        .cross do {
+            // two bars, leaning
+            (l:, t:) = (r * 0.95, r * 0.28);
+            for p: in [[x - l - t, y - l + t], [x - l + t, y - l - t], [x, y - t * 2.0], [x + l - t, y - l - t], [x + l + t, y - l + t], [x + t * 2.0, y], [x + l + t, y + l - t], [x + l - t, y + l + t], [x, y + t * 2.0], [x - l + t, y + l + t], [x - l - t, y + l - t], [x - t * 2.0, y]]& {
+                try put.append(a, p*);
+            }
+        }
+    }
+    return .ok;
+};
+
+// A text's outlines, as one area.
+Builder.letters := proc(this: *mut Self, fonts: *lettering.Fonts, t: scene.Text) -> Result(Error) {
+    font := fonts.of(t.bold);
+    size := t.size * this*.k;
+    first := this*.points.elems.len;
+    wide := text.width(font, size, t.text);
+    x := t.at[0] * this*.k - (wide if t.anchor == .end else wide * 0.5 if t.anchor == .middle else 0.0);
+    y := math.round(t.at[1] * this*.k);
+    k := font.scale(size);
+    failed := false;
+    _ = lettering.letters(font, t.text, size, proc(glyph:, pen:) {
+        if this.outline(font, glyph, x + pen, y, k) == .err { failed = true }
+    });
+    if failed { return .out_of_memory }
+    return this.item(.area, t.color, first, 0.0);
+};
+
+Builder.outline := proc(this: *mut Self, font: *text.Font, glyph: u32, x: f32, y: f32, k: f32) -> Result(Error) {
+    a := this*.a;
+    put := this*.points mut&;
+    outline := font.outline(a, glyph);
+    if outline.err => e: { return errors.of_font(e) }
+    now: [2]f32 = [0.0, 0.0];
+    at := proc(p: [2]f32) -> [2]f32 { return [x + p[0] * k, y - p[1] * k] };
+    for c: in outline.ok.cmds {
+        switch c* {
+            .move => p: do {
+                try put.append(a, scene.BREAK);
+                try put.append(a, at(p));
+                now = p;
+            }
+            .line => p: do {
+                try put.append(a, at(p));
+                now = p;
+            }
+            .quad => q: do {
+                for i: usize in 1..5 {
+                    t := f32.from(i) / 4.0;
+                    u := 1.0 - t;
+                    try put.append(a, at([u * u * now[0] + 2.0 * u * t * q[0] + t * t * q[2], u * u * now[1] + 2.0 * u * t * q[1] + t * t * q[3]]));
+                }
+                now = [q[2], q[3]];
+            }
+            .cubic => q: do {
+                for i: usize in 1..7 {
+                    t := f32.from(i) / 6.0;
+                    u := 1.0 - t;
+                    (c0:, c1:, c2:, c3:) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                    try put.append(a, at([c0 * now[0] + c1 * q[0] + c2 * q[2] + c3 * q[4], c0 * now[1] + c1 * q[1] + c2 * q[3] + c3 * q[5]]));
+                }
+                now = [q[4], q[5]];
+            }
+        }
+    }
+    return .ok;
+};
+
+// Part of the picture, as whole pixels: `left..right`, `top..bottom`.
+Area := struct { left: usize, top: usize, right: usize, bottom: usize };
+
+Area.empty := proc(self: Self) -> bool { return self.left >= self.right or self.top >= self.bottom };
+
+pixel := proc(v: f32, most: usize) -> usize { return usize.from(math.clamp(v, 0.0, f32.from(most))) };
+
+Area.cut := proc(self: Self, left: f32, top: f32, right: f32, bottom: f32) -> Self {
+    big := 1 << 20;
+    return .{
+        .left = math.max(self.left, pixel(math.floor(left), big)),
+        .top = math.max(self.top, pixel(math.floor(top), big)),
+        .right = math.min(self.right, pixel(math.ceil(right), big)),
+        .bottom = math.min(self.bottom, pixel(math.ceil(bottom), big)),
+    };
+};
+
+draw_bands := proc(from: usize, to: usize, w: *Work) {
+    for band: in from..to {
+        all := Area{ .left = 0, .top = band * BAND, .right = w*.width, .bottom = math.min((band + 1) * BAND, w*.height) };
+        clip := all;
+        for it: in w*.items {
+            if it*.what == .clip {
+                clip = all.cut(it*.left, it*.top, it*.right, it*.bottom);
+                continue;
+            }
+            area := clip.cut(it*.left, it*.top, it*.right, it*.bottom);
+            if area.empty() { continue }
+            points := w*.points[it*.first..it*.first + it*.count];
+            switch it*.what {
+                .area do {
+                    fill(w, points, area);
+                    paint(w, area, it*.color);
+                }
+                .lines do {
+                    for i: in 1..points.len { stroke(w, points[i - 1]*, points[i]*, it*.half, area) }
+                    if points.len == 1 { stroke(w, points[0]*, points[0]*, it*.half, area) }
+                    paint(w, area, it*.color);
+                }
+                .pieces do {
+                    for i: in 0..points.len by 2 { stroke(w, points[i]*, points[i + 1]*, it*.half, area) }
+                    paint(w, area, it*.color);
+                }
+                .dots do {
+                    for p: in points { dot(w, p*, it, area) }
+                }
+                .picture do { picture(w, it, area) }
+                .clip do { }
+            }
+        }
+    }
+};
+
+blend := proc(below: Color, c: Color, cover: f32) -> Color {
+    k := f32.from(c.a) * cover * (1.0 / 255.0);
+    if k >= 0.999 { return .{ .r = c.r, .g = c.g, .b = c.b, .a = 255 } }
+    u := 1.0 - k;
+    return .{
+        .r = u8.from(f32.from(below.r) * u + f32.from(c.r) * k + 0.5),
+        .g = u8.from(f32.from(below.g) * u + f32.from(c.g) * k + 0.5),
+        .b = u8.from(f32.from(below.b) * u + f32.from(c.b) * k + 0.5),
+        .a = 255,
+    };
+};
+
+// Puts the colour where the cover is, and clears it.
+paint := proc(w: *Work, area: Area, c: Color) {
+    for y: in area.top..area.bottom {
+        row := w*.pixels[y * w*.width + area.left..y * w*.width + area.right];
+        cover := w*.cover[y * w*.width + area.left..y * w*.width + area.right];
+        for p: in row, v: in cover {
+            if v* > 0.002 { p* = blend(p*, c, math.min(v*, 1.0)) }
+            v* = 0.0;
+        }
+    }
+};
+
+// The nearness of a line's pixels, with round ends.
+stroke := proc(w: *Work, a: [2]f32, b: [2]f32, half: f32, area: Area) {
+    if scene.is_break(a) or scene.is_break(b) { return }
+    // (thinner than a pixel: as wide as one, and paler)
+    strength := math.min(half * 2.0, 1.0);
+    r := math.max(half, 0.5) + 0.5;
+    (x0:, y0:, x1:, y1:) = (a[0], a[1], b[0], b[1]);
+    here := area.cut(math.min(x0, x1) - r, math.min(y0, y1) - r, math.max(x0, x1) + r, math.max(y0, y1) + r);
+    if here.empty() { return }
+    (dx:, dy:) = (x1 - x0, y1 - y0);
+    length2 := dx * dx + dy * dy;
+    per := 1.0 / length2 if length2 > 1.0e-12 else 0.0;
+    length := math.sqrt(length2);
+    // Straight up or down, as most of a long line is: between its ends every
+    // row is the same.
+    row: [8]f32 = undefined;
+    upright := dx == 0.0 and here.right - here.left <= row.len;
+    if upright {
+        for v: in row mut&[0..here.right - here.left], x: usize in here.left.. {
+            v* = math.max(math.min(r - math.fabs(f32.from(x) + 0.5 - x0), 1.0), 0.0) * strength;
+        }
+    }
+    (upper:, lower:) = (math.min(y0, y1), math.max(y0, y1));
+    for y: in here.top..here.bottom {
+        if upright and f32.from(y) + 0.5 >= upper and f32.from(y) + 0.5 <= lower {
+            cover := w*.cover[y * w*.width + here.left..y * w*.width + here.right];
+            for v: in cover, near: in row {
+                if near > v* { v* = near }
+            }
+            continue;
+        }
+        py := f32.from(y) + 0.5 - y0;
+        (left:, right:) = (here.left, here.right);
+        if math.fabs(dy) > 1.0e-3 {
+            // where the line's strip crosses this row
+            middle := x0 + py * dx / dy;
+            reach := r * length / math.fabs(dy) + 1.0;
+            left = math.max(left, pixel(math.floor(middle - reach), 1 << 20));
+            right = math.min(right, pixel(math.ceil(middle + reach), 1 << 20));
+        }
+        if left >= right { continue }
+        cover := w*.cover[y * w*.width + left..y * w*.width + right];
+        px := f32.from(left) + 0.5 - x0;
+        for v: in cover {
+            t := math.clamp((px * dx + py * dy) * per, 0.0, 1.0);
+            (ex:, ey:) = (px - t * dx, py - t * dy);
+            d2 := ex * ex + ey * ey;
+            if d2 < r * r {
+                near := math.min(r - math.sqrt(d2), 1.0) * strength;
+                if near > v* { v* = near }
+            }
+            px += 1.0;
+        }
+    }
+};
+
+dot := proc(w: *Work, at: [2]f32, it: *Item, area: Area) {
+    if scene.is_break(at) { return }
+    outer := it*.half + it*.ring_width;
+    here := area.cut(at[0] - outer - 1.0, at[1] - outer - 1.0, at[0] + outer + 1.0, at[1] + outer + 1.0);
+    for y: in here.top..here.bottom {
+        dy := f32.from(y) + 0.5 - at[1];
+        for x: in here.left..here.right {
+            dx := f32.from(x) + 0.5 - at[0];
+            d := math.sqrt(dx * dx + dy * dy);
+            if d >= outer + 0.5 { continue }
+            p := w*.pixels[y * w*.width + x];
+            if it*.ring_width > 0.0 { p* = blend(p*, it*.ring, math.clamp(outer + 0.5 - d, 0.0, 1.0)) }
+            p* = blend(p*, it*.color, math.clamp(it*.half + 0.5 - d, 0.0, 1.0));
+        }
+    }
+};
+
+// The exact cover of closed outlines, between breaks.
+fill := proc(w: *Work, points: *[][2]f32, area: Area) {
+    start: usize = 0;
+    for i: in 0..points.len + 1 {
+        if i < points.len and !scene.is_break(points[i]*) { continue }
+        for k: in start..i {
+            edge(w, points[k]*, points[k + 1 if k + 1 < i else start]*, area);
+        }
+        start = i + 1;
+    }
+    for y: in area.top..area.bottom {
+        sum: f32 = 0.0;
+        for v: in w*.cover[y * w*.width + area.left..y * w*.width + area.right] {
+            sum += v*;
+            v* = math.fabs(sum);
+        }
+    }
+};
+
+// Adds what the edge covers to its right.
+edge := proc(w: *Work, a: [2]f32, b: [2]f32, area: Area) {
+    if a[1] == b[1] { return }
+    (p:, q:, way:) = (a, b, f32.from(1.0));
+    if a[1] > b[1] { (p, q, way) = (b, a, -1.0) }
+    slope := (q[0] - p[0]) / (q[1] - p[1]);
+    (left:, wide:) = (f32.from(area.left), f32.from(area.right - area.left));
+    top := math.max(p[1], f32.from(area.top));
+    bottom := math.min(q[1], f32.from(area.bottom));
+    if top >= bottom { return }
+    x := p[0] + (top - p[1]) * slope - left;
+    y := usize.from(math.floor(top));
+    while top < bottom {
+        next := math.min(f32.from(y + 1), bottom);
+        dy := next - top;
+        to := x + slope * dy;
+        cover := w*.cover[y * w*.width + area.left..y * w*.width + area.right];
+        d := dy * way;
+        (lo:, hi:) = (math.clamp(math.min(x, to), 0.0, wide), math.clamp(math.max(x, to), 0.0, wide));
+        first := usize.from(math.floor(lo));
+        if first < cover.len {
+            last := usize.from(math.ceil(hi));
+            if last <= first + 1 {
+                // within one pixel
+                part := 1.0 - ((lo + hi) * 0.5 - f32.from(first));
+                cover[first]* += d * part;
+                if first + 1 < cover.len { cover[first + 1]* += d * (1.0 - part) }
+            } else {
+                // each pixel's part of the way down, and the area right of the edge in it
+                per := 1.0 / (hi - lo);
+                before: f32 = 0.0;
+                for i: in first..last + 1 {
+                    if i >= cover.len { break }
+                    // the area covered up to the end of pixel i
+                    (l:, r:) = (math.max(f32.from(i), lo), math.min(f32.from(i) + 1.0, hi));
+                    all := 0.0 if r <= l else (r - l) * per * (f32.from(i) + 1.0 - (l + r) * 0.5);
+                    done := (math.min(math.max(f32.from(i), lo), hi) - lo) * per;
+                    total := done + all;
+                    cover[i]* += d * (total - before);
+                    before = total;
+                }
+            }
+        }
+        x = to;
+        top = next;
+        y += 1;
+    }
+};
+
+picture := proc(w: *Work, it: *Item, area: Area) {
+    p := w*.cmds[it*.picture?]*.picture;
+    if p.width == 0 or p.height == 0 { return }
+    (sx:, sy:) = (f32.from(p.width) / (it*.right - it*.left), f32.from(p.height) / (it*.bottom - it*.top));
+    for y: in area.top..area.bottom {
+        v := (f32.from(y) + 0.5 - it*.top) * sy;
+        if !(v >= 0.0 and v < f32.from(p.height)) { continue }
+        row := p.pixels[usize.from(v) * p.width..][0..p.width];
+        for x: in area.left..area.right {
+            u := (f32.from(x) + 0.5 - it*.left) * sx;
+            if !(u >= 0.0 and u < f32.from(p.width)) { continue }
+            c := row[usize.from(u)]*;
+            if p.smooth { c = smooth(p.pixels, p.width, p.height, u - 0.5, v - 0.5) }
+            if c.a == 0 { continue }
+            to := w*.pixels[y * w*.width + x];
+            to* = blend(to*, c, 1.0);
+        }
+    }
+};
+
+// Between the four nearest pixels.
+smooth := proc(pixels: *[]Color, width: usize, height: usize, x: f32, y: f32) -> Color {
+    (cx:, cy:) = (math.clamp(x, 0.0, f32.from(width - 1)), math.clamp(y, 0.0, f32.from(height - 1)));
+    (i:, j:) = (usize.from(cx), usize.from(cy));
+    (right:, under:) = (math.min(i + 1, width - 1), math.min(j + 1, height - 1));
+    (u:, v:) = (cx - f32.from(i), cy - f32.from(j));
+    parts := [(pixels[j * width + i]*, (1.0 - u) * (1.0 - v)), (pixels[j * width + right]*, u * (1.0 - v)), (pixels[under * width + i]*, (1.0 - u) * v), (pixels[under * width + right]*, u * v)];
+    sum: [4]f32 = [0.0, 0.0, 0.0, 0.0];
+    for (c:, k:) in parts {
+        a := f32.from(c.a) * k;
+        sum[0] += f32.from(c.r) * a;
+        sum[1] += f32.from(c.g) * a;
+        sum[2] += f32.from(c.b) * a;
+        sum[3] += a;
+    }
+    if sum[3] <= 0.0 { return .{ .r = 0, .g = 0, .b = 0, .a = 0 } }
+    return .{ .r = u8.from(sum[0] / sum[3] + 0.5), .g = u8.from(sum[1] / sum[3] + 0.5), .b = u8.from(sum[2] / sum[3] + 0.5), .a = u8.from(math.min(sum[3] + 0.5, 255.0)) };
+};

@@ -1,0 +1,24 @@
+// Plots in windows and pages, with ui (https://github.com/Neperion/ui).
+// Apart from plot.nox because a window needs the C library on Linux, and
+// a program that only writes files doesn't:
+//
+//     plot := import("plot");
+//     plot_ui := import("plot/plot_ui.nox");
+//     ...among other widgets:
+//     _ = plot_ui.view(u, "wave"&, this*.wave mut&, .{ .width = .grow, .height = .grow }, proc(p:) {
+//         p.curve(proc(x:) -> { return math.sin(x * this*.speed) }, "wave");
+//     });
+view_ := import("plot/view.nox");
+_plot := import("plot.nox");             // (what a plot can hold is declared there)
+
+export {
+    Seen,
+    View,
+    show,
+    view,
+}
+
+Seen := view_.Seen;
+View := view_.View;
+show := view_.show;
+view := view_.view;

@@ -1,0 +1,118 @@
+// For the tests: what a plot draws, before it becomes a file.
+std := import("std.nox");
+using std.prelude;
+testing := std.testing;
+plot := import("../plot.nox");
+save := import("../plot/save.nox");
+scene := import("../plot/scene.nox");
+
+export {
+    Drawn,
+    Error,
+    Total,
+    drawn,
+    short_of_memory,
+}
+
+Error := union { std: std.Error, plot: plot.Error, memory: AllocError };
+
+Drawn := struct { job: *mut save.Job };
+
+// What `body` draws, checked by the way: every place is a number.
+drawn := proc(options: plot.Options, body: proc(p: *mut plot.Plot)) -> Result(plot.Error, Drawn) {
+    a := testing.allocator;
+    o := options;
+    o.allocator = a;
+    job := try a.create(save.Job);
+    begun := job.begin(o&);
+    if begun.err => e: {
+        a.destroy(job);
+        return .{ .err = e };
+    }
+    self := Drawn{ .job = job };
+    while job*.fig mut&.next() { body(job*.fig.root?) }
+    if job*.fig.why? => e: {
+        self.drop();
+        return .{ .err = e };
+    }
+    return .{ .ok = self };
+};
+
+Drawn.drop := proc(self: Self) {
+    self.job.finish();
+    testing.allocator.destroy(self.job);
+};
+
+Drawn.cmds := proc(self: Self) -> *[]scene.Cmd { return self.job*.fig.s.cmds.elems };
+
+Drawn.points := proc(self: Self, first: usize, count: usize) -> *[][2]f32 { return self.job*.fig.s.points.elems[first..first + count] };
+
+// Where the marks are.
+Drawn.plane := proc(self: Self) -> scene.Rect { return self.job*.fig.root?*.plane };
+
+// Where a number of the axes is in the picture.
+Drawn.at := proc(self: Self, x: f64, y: f64) -> [2]f32 {
+    p := self.job*.fig.root?;
+    return [f32.from(p*.sx&.place(x)), f32.from(p*.sy&.place(y))];
+};
+
+Total := struct { lines: usize = 0, areas: usize = 0, marks: usize = 0, boxes: usize = 0, pictures: usize = 0, texts: usize = 0 };
+
+// How many there are of each. (Marks count one by one.)
+Drawn.count := proc(self: Self) -> Total {
+    t := Total{ };
+    for c: in self.cmds() {
+        switch c* {
+            .lines do { t.lines += 1 }
+            .area do { t.areas += 1 }
+            .marks => m: do { t.marks += m.count }
+            .box do { t.boxes += 1 }
+            .picture do { t.pictures += 1 }
+            .text do { t.texts += 1 }
+            else { }
+        }
+    }
+    return t;
+};
+
+Drawn.says := proc(self: Self, text: *str) -> bool {
+    for c: in self.cmds() {
+        if c*.text => t: and t.text.eq(text) { return true }
+    }
+    return false;
+};
+
+// The first line that isn't one of the plot's own.
+Drawn.first_line := proc(self: Self) -> *[][2]f32 {
+    for c: in self.cmds() {
+        if c*.lines => l: { return self.points(l.first, l.count) }
+    }
+    return []&;
+};
+
+// The boxes in a colour.
+Drawn.boxes := proc(self: Self, a: Allocator, c: plot.Color) -> Result(plot.Error, *mut []scene.Rect) {
+    out := List(scene.Rect){ };
+    for d: in self.cmds() {
+        if d*.box => b: and b.color == c { try out mut&.append(a, b.at) }
+    }
+    return .{ .ok = try out mut&.to_owned_slice(a) };
+};
+
+// Makes `body`'s plot with memory for one allocation, for two, and so on:
+// each time it is an error that says so, or the whole plot.
+short_of_memory := proc(body: proc(p: *mut plot.Plot), letters: plot.Options = .{ }) -> Result(Error) {
+    try testing.run_out_of_memory(proc(a:) -> {
+        o := letters;
+        o.allocator = a;
+        made := plot.text(o, body);
+        if made.err => e: {
+            if e == .out_of_memory { return .{ .err = .{ .alloc = .out_of_memory } } }
+            std.io.eprintln(f"{e.describe()}");
+            return .{ .err = testing.fail() };
+        }
+        a.free(made.ok);
+        return .ok;
+    });
+    return .ok;
+};

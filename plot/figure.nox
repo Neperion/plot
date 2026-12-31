@@ -1,0 +1,342 @@
+// A figure on its way to a picture. The program's procedure describes a plot
+// and is called a few times, and nothing of what it hands over is kept from
+// one call to the next: no copy of the data that could go stale, no pointer
+// to data that is gone.
+//
+//   1. measure: what the numbers span, what texts there are;
+//   2. closer:  what a logarithmic axis needs to know of numbers of 0 or less
+//               (only when there are any and the axis was named after them);
+//   3. sample:  how high curves reach over that range, how full histograms are
+//               (only when there are any);
+//   4. draw:    all has its place, so marks go straight into the scene.
+//
+// So the order of calls never matters: an axis set after a line is an axis
+// set before it.
+std := import("std.nox");
+using std.prelude;
+column := import("column.nox");
+scale := import("scale.nox");
+scene := import("scene.nox");
+color := import("color.nox");
+lettering := import("lettering.nox");
+Error := import("errors.nox").Error;
+Color := color.Color;
+Bounds := column.Bounds;
+Column := column.Column;
+Scale := scale.Scale;
+Rect := scene.Rect;
+Pool := std.jobs.Pool;
+
+export {
+    Axis,
+    AxisState,
+    Bins,
+    Heat,
+    Entry,
+    Figure,
+    Hover,
+    Legend,
+    Note,
+    Plot,
+    Span,
+    Spot,
+    Stage,
+    Swatch,
+    Grid,
+    Grab,
+    NO_COLOR,
+}
+
+NO_COLOR := Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
+
+Stage := union { measure:, closer:, sample:, draw: };
+
+// From a number to another.
+Span := struct { from: f64, to: f64 };
+
+// What can be said of an axis: `p.x("time (s)", .{ .from = 0 })`. What isn't
+// said comes from the data.
+Axis := struct {
+    from: ?f64 = null,
+    to: ?f64 = null,
+    scale: scale.Kind = .linear,
+    ticks: scale.Count = .numbers,
+    reversed: bool = false,          // the numbers go down (y), or to the left (x)
+    zero: bool = false,              // 0 is on it, whatever the data
+};
+
+Legend := union { top:, right:, ends:, none: };
+
+// Several plots in one figure: `p.grid(.{ .columns = 2 })`.
+Grid := struct {
+    columns: usize = 2,
+    same_x: bool = false,            // the plots share their range, so that they can be compared
+    same_y: bool = false,
+    gap: f32 = 20.0,
+};
+
+Swatch := union { line:, dash:, dot: scene.Shape, box: };
+
+Entry := struct { name: *str, color: Color, swatch: Swatch, hidden: bool = false, end: ?f32 = null };
+
+// A text beside something, and the places it may have.
+Label := struct { text: *str, places: [4][2]f32 };
+
+// What a mark's calls tell each other.
+Note := struct {
+    slot: usize,                     // its colour's
+    name: *str = ""&,
+    length: usize = 0,
+    rising: bool = false,            // its x go up
+    bounds: Bounds = .{ },           // a histogram's or a heatmap's values
+    counts: *mut []f64 = undefined,  // a histogram's
+    gap: f64 = 1.0,                  // the smallest step from bar to bar
+};
+
+// What lies under the pointer, for a readout.
+// (`y` is the value, also of a heatmap's square)
+Hover := struct { name: *str, color: Color, x: f64, y: f64, at: [2]f32, text: *str = ""& };
+
+Spot := struct { at: Rect, name: *str };
+
+AxisState := struct {
+    label: *str = ""&,
+    axis: Axis = .{ },
+    data: Bounds = .{ },
+    curves: Bounds = .{ },           // how far curves reach
+    names: ?*[]*str = null,          // the places have names
+    foot: bool = false,              // bars stand on it: it begins at 0
+    room: bool = false,              // a marker or a line's top needs some space
+    words: bool = false,             // numbers stand beyond the ends of bars
+    low: f64 = 0.0,                  // what was settled on
+    high: f64 = 1.0,
+};
+
+// One plot of a figure. A program gets it as `p` and says what it shows.
+Plot := struct {
+    fig: *mut Figure,
+    // Internal.
+    title_text: *str = ""&,
+    subtitle_text: *str = ""&,
+    ax: AxisState = .{ },            // across
+    ay: AxisState = .{ },            // up
+    legend_place: Legend = .top,
+    equal: bool = false,
+    has_curves: bool = false,
+    notes: List(*mut Note) = .{ },
+    calls: usize = 0,                // marks so far in this round
+    entries: List(Entry) = .{ },
+    labels: List(Label) = .{ },
+    parts: List(*mut Plot) = .{ },
+    part: usize = 0,
+    grid_of: Grid = .{ },
+    bar_series: usize = 0,           // marks that stand beside each other
+    bar_at: usize = 0,
+    bar_begun: bool = false,
+    histograms: usize = 0,
+    across: bool = false,            // its bars lie
+    stack_up: ?*mut []f64 = null,
+    stack_down: ?*mut []f64 = null,
+    bins: ?Bins = null,              // all histograms of a plot count in the same steps
+    heat: ?Heat = null,
+    cell: Rect = .{ },               // where in the figure
+    plane: Rect = .{ },              // where the marks are
+    x_ticks: *mut []scale.Tick = undefined,
+    y_ticks: *mut []scale.Tick = undefined,
+    sx: Scale = .{ },
+    sy: Scale = .{ },
+    small: bool = false,             // one of several: a smaller title
+    names_beside: bool = false,
+    told: bool = false,              // its names stand once for all of them, above
+    view_x: ?Span = null,            // what a window shows
+    view_y: ?Span = null,
+};
+
+Bins := struct { from: f64, step: f64, count: usize };
+Heat := struct { map: color.Map, low: f64, high: f64, label: *str };
+
+Figure := struct {
+    a: Allocator,                    // an arena, gone with the figure
+    s: scene.Scene,
+    theme: color.Theme,
+    measure: lettering.Measure,
+    stage: Stage = .measure,
+    round: usize = 0,
+    root: ?*mut Plot = null,
+    why: ?Error = null,
+    names: List(*str) = .{ },        // whose colours are given out
+    pool: ?*mut Pool = null,
+    resolution: f64 = 1.0,           // pixels for a point: how finely lines are cut
+    pointer: ?[2]f32 = null,
+    hidden: *[]*str = []&,     // series that a window doesn't show
+    hovers: List(Hover) = .{ },
+    left_out: usize = 0,             // values without a place on a logarithmic axis
+    spots: List(Spot) = .{ },        // where the names are, for clicks
+    view_x: ?Span = null,
+    view_y: ?Span = null,
+    steady: ?[2]f32 = null,          // a window: at least so much room at the left and the right, so that the plot stays where it is while it is moved
+    grab: ?Grab = null,              // the handle that is being dragged
+    handles: usize = 0,              // in this round
+    near: ?usize = null,             // the handle under the pointer
+    seconds: f64 = 0.0,              // since the plot was first shown
+    moving: bool = false,            // it asked for the time: another picture follows
+};
+
+// A handle on its way to a place.
+Grab := struct { handle: usize, to: [2]f64 };
+
+// Whether this round is one between measuring and drawing, which only some
+// marks need.
+Figure.between := proc(this: *Self) -> bool { return this*.stage == .closer or this*.stage == .sample };
+
+// Keeps the first error; the marks after it do nothing.
+Figure.fail := proc(this: *mut Self, e: Error) {
+    if this*.why == null { this*.why = e }
+};
+
+// The value, or null with the error kept.
+with T: type {
+    Figure.got := proc(this: *mut Self, r: Result(AllocError, T)) -> ?T {
+        if r.ok => v: { return v }
+        this.fail(.out_of_memory);
+        return null;
+    };
+}
+
+Figure.keep := proc(this: *mut Self, r: Result(AllocError)) {
+    if r == .err { this.fail(.out_of_memory) }
+};
+
+Figure.text := proc(this: *mut Self, f: Format) -> *str {
+    if this.got(f.allocate(this*.a))? => t: { return t }
+    return ""&;
+};
+
+Figure.width := proc(this: *Self, bytes: *str, size: f32, bold: bool = false) -> f32 {
+    return this*.measure.width*(this*.measure.ctx, bytes, size, bold);
+};
+
+// Which of the series' colours this name has: the same one in every plot of
+// the figure, whatever else is shown.
+Figure.slot := proc(this: *mut Self, name: *str) -> usize {
+    if name.len > 0 {
+        for n: in this*.names.elems, i: usize in 0.. {
+            if n*.eq(name) { return i }
+        }
+    }
+    this.keep(this*.names mut&.append(this*.a, name));
+    return this*.names.elems.len - 1;
+};
+
+// The colour of a slot. There are eight that can be told apart; what comes
+// after them is grey, not one of the eight again.
+Figure.series := proc(this: *Self, slot: usize) -> Color {
+    return this*.theme.series[slot] if slot < 8 else this*.theme.muted;
+};
+
+Figure.is_hidden := proc(this: *Self, name: *str) -> bool {
+    if name.len == 0 { return false }
+    for h: in this*.hidden {
+        if h*.eq(name) { return true }
+    }
+    return false;
+};
+
+// ---------------------------------------------------------------- what a program says
+
+// The title: what the plot shows.
+Plot.title := proc(this: *mut Self, f: Format) { this*.title_text = this*.fig.text(f) };
+
+// A line under the title.
+Plot.subtitle := proc(this: *mut Self, f: Format) { this*.subtitle_text = this*.fig.text(f) };
+
+// The horizontal axis: what it counts, with its unit, and its range.
+Plot.x := proc(this: *mut Self, label: Format = "", axis: Axis = .{ }) {
+    this*.ax.label = this*.fig.text(label);
+    this*.ax.axis = axis;
+};
+
+// The vertical one. Its label stands above it, where it can be read.
+Plot.y := proc(this: *mut Self, label: Format = "", axis: Axis = .{ }) {
+    this*.ay.label = this*.fig.text(label);
+    this*.ay.axis = axis;
+};
+
+// Where the names of the series stand (`.top`), or that they aren't shown.
+Plot.legend := proc(this: *mut Self, place: Legend) { this*.legend_place = place };
+
+// One step of x is as long as one of y: a circle is round.
+Plot.same_scale := proc(this: *mut Self) { this*.equal = true };
+
+// How long the plot has been shown, in seconds. A plot that asks moves: a
+// window shows it again and again, a film once for each picture, and a file
+// as it is at `Options.seconds`.
+Plot.seconds := proc(this: *mut Self) -> f64 {
+    this*.fig*.moving = true;
+    return this*.fig*.seconds;
+};
+
+// This plot holds others, `columns` beside each other: `p.plot(proc(q:) { ... })`
+// for each.
+Plot.grid := proc(this: *mut Self, grid: Grid) { this*.grid_of = grid };
+
+// ---------------------------------------------------------------- rounds
+
+// Begins a round of a plot: what the body says is said again.
+Plot.begin := proc(this: *mut Self) {
+    this*.calls = 0;
+    this*.part = 0;
+    this*.bar_at = 0;
+    this*.bar_begun = false;
+    this*.stack_up = null;
+    this*.stack_down = null;
+    this*.entries mut&.clear();
+    this*.labels mut&.clear();
+};
+
+// A mark's note: made in the first round, found again in the others. Null
+// when there is nothing to do, since something went wrong or it is hidden.
+Plot.mark := proc(this: *mut Self, name: Format, chosen: ?Color, swatch: Swatch) -> ?*mut Note {
+    fig := this*.fig;
+    if fig*.why != null { return null }
+    i := this*.calls;
+    this*.calls += 1;
+    note: *mut Note = undefined;
+    if i < this*.notes.elems.len {
+        note = this*.notes.elems[i]*;
+    } else {
+        note = fig.got(fig*.a.create(Note))? orelse return null;
+        text := fig.text(name);
+        note* = .{ .slot = 0, .name = text };
+        // (a colour that was chosen takes none of the others away)
+        if chosen == null { note*.slot = fig.slot(text) }
+        fig.keep(this*.notes mut&.append(fig*.a, note));
+    }
+    off := fig.is_hidden(note*.name);
+    if note*.name.len > 0 {
+        known := false;
+        for e: in this*.entries.elems { known = known or e*.name.eq(note*.name) }
+        if !known {
+            c := chosen? orelse fig.series(note*.slot);
+            fig.keep(this*.entries mut&.append(fig*.a, .{ .name = note*.name, .color = c, .swatch = swatch, .hidden = off }));
+        }
+    }
+    return null if off else note;
+};
+
+// How many values the columns of a mark have; null, and an error kept, when
+// they don't agree.
+Plot.length := proc(this: *mut Self, columns: *[]Column) -> ?usize {
+    n: ?usize = null;
+    for c: in columns {
+        if c*.len()? => l: {
+            if n? => m: and m != l {
+                this*.fig.fail(.different_lengths);
+                return null;
+            }
+            n = l;
+        }
+    }
+    if n == null { this*.fig.fail(.no_length) }
+    return n;
+};

@@ -1,0 +1,45 @@
+// Why a plot could not be made. Marks don't return errors: the plot keeps
+// the first one, and `save` returns it (a window shows it in the plot).
+std := import("std.nox");
+image := import("codec/image.nox");
+text := import("media/text.nox");
+
+export {
+    Error,
+    of_font,
+    of_image,
+}
+
+Error := union {
+    out_of_memory:,
+    different_lengths:,        // columns of one mark that don't have as many values
+    no_length:,                // an endless column (`plot.every`) where nothing says how many values
+    bad_range:,                // an axis that ends where it begins, or a logarithmic one from 0 or less
+    bad_shape:,                // a heatmap whose values don't fill whole rows
+    no_size:,                  // a picture less than a point wide or high, or without pixels
+    too_large:,                // a picture more than 30 000 points wide or high, or of more than 268 million pixels
+    unknown_kind:,             // the file's name ends neither in .svg nor in .png
+    formula: *str,             // a formula could not be read, and why
+    file: std.os.Error,        // the file could not be written
+};
+
+// What went wrong, in a sentence to show.
+Error.describe := proc(self: Self) -> *str {
+    switch self {
+        .out_of_memory do { return "out of memory"& }
+        .different_lengths do { return "the columns of a mark have different lengths"& }
+        .no_length do { return "an endless column needs one with a length beside it"& }
+        .bad_range do { return "an axis needs a start below its end, and above 0 if it is logarithmic"& }
+        .bad_shape do { return "the values of a heatmap don't fill whole rows"& }
+        .no_size do { return "the picture needs a width, a height and a scale"& }
+        .too_large do { return "the picture is too large"& }
+        .unknown_kind do { return "the file's name must end in .svg or .png"& }
+        .formula => why: do { return why }
+        .file => e: do { return e.describe() }
+    }
+};
+
+// (the fonts are plot's own and whole, so only memory can be missing)
+of_font := proc(_: text.TextError) -> Error { return .out_of_memory };
+
+of_image := proc(e: image.ImageError) -> Error { return .out_of_memory if e == .out_of_memory else .too_large };

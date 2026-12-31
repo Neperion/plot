@@ -1,0 +1,292 @@
+// How numbers become places along an axis, and where its ticks go.
+//
+// Ticks stand at multiples of 1, 2 or 5 times a power of ten, as close as
+// their labels allow. Only the size of the range decides the step, never
+// where it is: while a person moves the plot, ticks move with it and don't
+// jump. Each label is the whole number: no factor hidden in a corner.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+
+export {
+    Kind,
+    Scale,
+    Tick,
+    Count,
+    ticks,
+    step_for,
+    digits,
+    number,
+    roomy,
+    superscript,
+}
+
+Kind := union {
+    linear:,
+    log:,                    // powers of ten evenly apart; only numbers above 0
+};
+
+// What the ticks count in.
+Count := union {
+    numbers:,
+    pi:,                     // parts of π, for angles
+    none:,                   // no ticks
+};
+
+// From `low..high` of the numbers to `from..to` of the picture.
+Scale := struct {
+    kind: Kind = .linear,
+    low: f64 = 0.0,
+    high: f64 = 1.0,
+    from: f64 = 0.0,
+    to: f64 = 1.0,
+};
+
+// Where a number is (not a number: it has no place, as 0 on a logarithmic axis).
+Scale.place := proc(this: *Self, v: f64) -> f64 {
+    switch this*.kind {
+        .linear do { return this*.from + (v - this*.low) / (this*.high - this*.low) * (this*.to - this*.from) }
+        .log do {
+            if !(v > 0.0) { return f64.nan }
+            (a:, b:) = (math.log10(this*.low), math.log10(this*.high));
+            return this*.from + (math.log10(v) - a) / (b - a) * (this*.to - this*.from);
+        }
+    }
+};
+
+// The number at a place.
+Scale.value := proc(this: *Self, at: f64) -> f64 {
+    t := (at - this*.from) / (this*.to - this*.from);
+    switch this*.kind {
+        .linear do { return this*.low + (this*.high - this*.low) * t }
+        .log do {
+            (a:, b:) = (math.log10(this*.low), math.log10(this*.high));
+            return math.pow(10.0, a + (b - a) * t);
+        }
+    }
+};
+
+// A range that can be counted in: not so far out, nor so short beside its
+// numbers, that a step along it would be lost to rounding.
+roomy := proc(from: f64, to: f64, log: bool) -> (f64, f64) {
+    (low:, high:) = (math.clamp(from, -1.0e300, 1.0e300), math.clamp(to, -1.0e300, 1.0e300));
+    if log {
+        low = math.max(low, 1.0e-300);
+        high = math.max(high, low * 1.000001);
+        return (low, high);
+    }
+    least := math.max(math.max(math.fabs(low), math.fabs(high)) * 1.0e-12, 1.0e-300);
+    if high - low >= least { return (low, high) }
+    middle := low + (high - low) * 0.5;
+    return (middle - least * 0.5, middle + least * 0.5);
+};
+
+Tick := struct {
+    at: f64,                 // the number
+    label: *str,             // "" for the small ones between
+};
+
+// The smallest of 1, 2, 5, 10, 20... times a power of ten that is `least` or more.
+step_for := proc(least: f64) -> f64 {
+    if !(least > 0.0) or least - least != 0.0 { return 1.0 }
+    power := math.pow(10.0, math.floor(math.log10(least)));
+    for k: in [1.0, 2.0, 5.0, 10.0]& {
+        // (a hair of slack: 0.2 / 0.1 isn't exactly 2)
+        if power * k* >= least * 0.999999 { return tidy(power * k*) }
+    }
+    return tidy(power * 10.0);
+};
+
+// The number written shortest near `v`: 0.2 for 0.20000000000000001.
+tidy := proc(v: f64) -> f64 {
+    if v == 0.0 { return v }
+    e := math.floor(math.log10(math.fabs(v)));
+    if e >= 0.0 { return math.round(v) if e > 6.0 else math.round(v * 1.0e6) / 1.0e6 }
+    p := math.pow(10.0, 3.0 - e);
+    return math.round(v * p) / p if p - p == 0.0 else v;
+};
+
+// How many digits after the point a step of an axis needs.
+digits := proc(step: f64) -> usize {
+    d: usize = 0;
+    s := math.fabs(step);
+    while d < 17 and math.fabs(s - math.round(s)) > 1.0e-6 * s {
+        s *= 10.0;
+        d += 1;
+    }
+    return d;
+};
+
+// The ticks of an axis `size` long whose labels need `room` for each.
+ticks := proc(a: Allocator, scale: *Scale, count: Count, room: f64) -> Result(AllocError, *mut []Tick) {
+    out := List(Tick){ };
+    size := math.fabs(scale*.to - scale*.from);
+    if size < 1.0 or !(scale*.high > scale*.low) { return out mut&.to_owned_slice(a) }
+    if count == .none { return out mut&.to_owned_slice(a) }
+    if scale*.kind == .log {
+        try log_ticks(a, out mut&, scale, size, room);
+        return out mut&.to_owned_slice(a);
+    }
+    // (parts of π are for angles: elsewhere they would be long numbers too)
+    angles := count == .pi and scale*.high - scale*.low > 0.1 and math.max(math.fabs(scale*.low), math.fabs(scale*.high)) < 1.0e5;
+    unit := math.pi if angles else 1.0;
+    (low:, high:) = (scale*.low / unit, scale*.high / unit);
+    step := pi_step((high - low) * room / size) if angles else step_for((high - low) * room / size);
+    // (a hair outside is on the axis: the last label of 0..1 isn't lost to rounding)
+    slack := (high - low) * 1.0e-9;
+    first := math.ceil((low - slack) / step);
+    last := math.floor((high + slack) / step);
+    if !(last - first < 10000.0) { return out mut&.to_owned_slice(a) }
+    n := first;
+    while n <= last {
+        at := n * step;
+        label := try pi_label(a, n, step) if angles else try number(a, at, step, math.max(math.fabs(low), math.fabs(high)));
+        try out mut&.append(a, .{ .at = at * unit, .label = label });
+        n += 1.0;
+    }
+    return out mut&.to_owned_slice(a);
+};
+
+// A label: as many digits as the step has, thousands apart, and a power of
+// ten for what is very large or very small.
+number := proc(a: Allocator, v: f64, step: f64, largest: f64) -> Result(AllocError, *str) {
+    if math.fabs(v) < step * 1.0e-6 { return "0"& }
+    if largest >= 1.0e9 or largest < 1.0e-4 {
+        // (the same power along the whole axis, so that labels can be
+        // compared, and the step's where that keeps them short: 2×10⁹, 4×10⁹)
+        e := math.floor(math.log10(step if largest < step * 1000.0 else largest) + 1.0e-9);
+        unit := math.pow(10.0, e);
+        d := digits(step / unit);
+        out := String{ };
+        try out mut&.append(a, try grouped(a, v / unit, d));
+        try out mut&.append(a, "×10"&);
+        try out mut&.append(a, try superscript(a, i32.from(e)));
+        return out mut&.to_owned_str(a);
+    }
+    return grouped(a, v, digits(step));
+};
+
+// `v` with `d` digits after the point.
+fixed := proc(a: Allocator, v: f64, d: usize) -> Result(AllocError, *mut str) {
+    switch d {
+        0 do { return f"{v#.0f}".allocate(a) }
+        1 do { return f"{v#.1f}".allocate(a) }
+        2 do { return f"{v#.2f}".allocate(a) }
+        3 do { return f"{v#.3f}".allocate(a) }
+        4 do { return f"{v#.4f}".allocate(a) }
+        5 do { return f"{v#.5f}".allocate(a) }
+        6 do { return f"{v#.6f}".allocate(a) }
+        7 do { return f"{v#.7f}".allocate(a) }
+        8 do { return f"{v#.8f}".allocate(a) }
+        9 do { return f"{v#.9f}".allocate(a) }
+        10 do { return f"{v#.10f}".allocate(a) }
+        11 do { return f"{v#.11f}".allocate(a) }
+        12 do { return f"{v#.12f}".allocate(a) }
+        13 do { return f"{v#.13f}".allocate(a) }
+        14 do { return f"{v#.14f}".allocate(a) }
+        15 do { return f"{v#.15f}".allocate(a) }
+        16 do { return f"{v#.16f}".allocate(a) }
+        else { return f"{v#.17f}".allocate(a) }
+    }
+};
+
+// `-12 345.67`, with a real minus sign and thin spaces.
+grouped := proc(a: Allocator, v: f64, d: usize) -> Result(AllocError, *str) {
+    plain: *str = try fixed(a, math.fabs(v), d);
+    whole := index_of_point(plain)? orelse plain.len;
+    out := String{ };
+    if v < 0.0 { try out mut&.append(a, "−"&) }
+    for c: in bytes_of(plain), i: usize in 0.. {
+        // (four digits stay together: 2026 is a year)
+        if i > 0 and i < whole and whole > 4 and (whole - i) % 3 == 0 { try out mut&.append(a, "\u{202f}"&) }
+        try out mut&.append_char(a, char.from(c*));
+    }
+    return out mut&.to_owned_str(a);
+};
+
+index_of_point := proc(text: *[]u8) -> ?usize { return text.index_of_scalar('.') };
+
+bytes_of := proc(text: *[]u8) -> *[]u8 { return text };
+
+UP := ["⁰"&, "¹"&, "²"&, "³"&, "⁴"&, "⁵"&, "⁶"&, "⁷"&, "⁸"&, "⁹"&];
+
+superscript := proc(a: Allocator, e: i32) -> Result(AllocError, *str) {
+    out := String{ };
+    if e < 0 { try out mut&.append(a, "⁻"&) }
+    text := try f"{math.abs(e)}".allocate(a);
+    for c: in bytes_of(text) { try out mut&.append(a, UP[usize.from(c* - '0')]) }
+    return out mut&.to_owned_str(a);
+};
+
+// 1, 2, 5... of π, or a half, a quarter, a sixth, a twelfth... of it.
+pi_step := proc(least: f64) -> f64 {
+    best := 0.0;
+    for part: in [1.0, 2.0, 4.0, 6.0, 12.0, 24.0]& {
+        if 1.0 / part* >= least { best = 1.0 / part* }
+    }
+    return best if best > 0.0 else step_for(least);
+};
+
+pi_label := proc(a: Allocator, n: f64, step: f64) -> Result(AllocError, *str) {
+    if n == 0.0 { return "0"& }
+    sign := "−"& if n < 0.0 else ""&;
+    top := math.fabs(n) if step < 1.0 else math.fabs(n) * step;
+    below := math.round(1.0 / step) if step < 1.0 else 1.0;
+    // in lowest terms
+    (p:, q:) = (top, below);
+    while q > 0.5 { (p, q) = (q, p - math.floor(p / q) * q) }
+    top /= p;
+    below /= p;
+    head := try f"{top#.0f}".allocate(a) if top > 1.0 else ""&;
+    if below > 1.0 { return f"{sign}{head}π/{below#.0f}".allocate(a) }
+    return f"{sign}{head}π".allocate(a);
+};
+
+// Powers of ten, every second or third of them where they are close, and
+// the twos and fives between where they are far apart.
+log_ticks := proc(a: Allocator, out: *mut List(Tick), scale: *Scale, size: f64, room: f64) -> Result(AllocError) {
+    (low:, high:) = (math.log10(scale*.low), math.log10(scale*.high));
+    decades := high - low;
+    if decades < 0.7 {
+        // less than a decade or so: the ticks of a linear axis
+        // (as far apart as they need to be at the upper end, where they are closest)
+        step := step_for(math.min(scale*.high * decades * math.log(10.0) * room / size, (scale*.high - scale*.low) * 0.5));
+        n := math.ceil(scale*.low / step - 1.0e-9);
+        while n * step <= scale*.high * (1.0 + 1.0e-9) {
+            try out.append(a, .{ .at = n * step, .label = try number(a, n * step, step, scale*.high) });
+            n += 1.0;
+        }
+        return .ok;
+    }
+    each := math.max(1.0, math.ceil(decades * room / size));       // decades from label to label
+    plain := scale*.low >= 0.99e-3 and scale*.high <= 1.01e5;
+    wide := size / decades;                                        // the length of one decade
+    e := math.floor(low);
+    while e <= high {
+        power := math.pow(10.0, e);
+        for k: usize in 1..10 {
+            v := power * f64.from(k);
+            if e < 0.0 { v = f64.from(k) / math.pow(10.0, -e) }    // (0.3, not 0.30000000000000004)
+            l := math.log10(v);
+            if l < low - 1.0e-9 or l > high + 1.0e-9 { continue }
+            label := ""&;
+            if k == 1 and e == math.round(e / each) * each {
+                label = try number(a, v, power, 1.0) if plain else try power_label(a, i32.from(e));
+            } else if (k == 2 or k == 5) and wide >= room * 3.4 {
+                label = try number(a, v, power, 1.0) if plain else ""&;
+            }
+            if k == 1 or wide >= 28.0 { try out.append(a, .{ .at = v, .label = label }) }
+        }
+        e += 1.0;
+    }
+    return .ok;
+};
+
+power_label := proc(a: Allocator, e: i32) -> Result(AllocError, *str) {
+    if e == 0 { return "1"& }
+    if e == 1 { return "10"& }
+    out := String{ };
+    try out mut&.append(a, "10"&);
+    try out mut&.append(a, try superscript(a, e));
+    return out mut&.to_owned_str(a);
+};

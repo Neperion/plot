@@ -1,0 +1,144 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plot
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          # main with the two fixes that plot's tests need (nox 463, 466): to
+          # be removed when they are merged
+          ref: claude/plot-needs
+          path: nox
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Put gcc on the PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "${{ runner.temp }}\msys64\ucrt64\bin" >> $env:GITHUB_PATH
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+        run: cd nox && sh bootstrap/build.sh --from seed
+      - name: Build Nox (Windows)
+        if: steps.nox-cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: cmd
+        run: cd nox && call bootstrap\build.cmd --from seed
+      - name: Put Nox on the PATH
+        if: runner.os != 'Windows'
+        run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - name: Put Nox on the PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "$env:GITHUB_WORKSPACE\nox\bin" >> $env:GITHUB_PATH
+      - name: Packages (for windows)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libwayland-dev libasound2-dev xvfb
+      - name: Tests
+        working-directory: plot
+        run: |
+          failed=
+          for mode in debug safe fast; do
+            for t in tests/*_test.nox; do
+              echo "== $t, $mode"
+              nox test -O $mode $t || failed="$failed $t($mode)"
+            done
+          done
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+      - name: Examples, and the program of the README
+        working-directory: plot
+        run: |
+          mkdir -p out
+          nox run -O fast examples/gallery.nox -- out
+          for e in calculator live window; do nox build examples/$e.nox -o out/$e; done
+          nox check bench/speed.nox
+          sh tests/readme.sh
+      - name: A window opens and closes
+        if: runner.os == 'Linux'
+        working-directory: plot
+        run: xvfb-run -a -s "-noreset -screen 0 1000x640x24" timeout 5 out/window || [ $? = 124 ]
+      - name: Keep the pictures
+        uses: actions/upload-artifact@v4
+        with:
+          name: pictures-${{ matrix.os }}
+          path: |
+            plot/out/*.svg
+            plot/out/*.png
+
+  other:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plot
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          # main with the two fixes that plot's tests need (nox 463, 466): to
+          # be removed when they are merged
+          ref: claude/plot-needs
+          path: nox
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true'
+        run: cd nox && sh bootstrap/build.sh --from seed
+      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libwayland-dev libasound2-dev
+      - name: Plots and formulas put together by chance
+        working-directory: plot
+        run: |
+          nox test -O safe --fuzz=30s tests/any_plot_test.nox
+          nox test -O safe --fuzz=30s tests/formula_test.nox
+      - name: Files without a C compiler, windows and pages for the other systems
+        working-directory: plot
+        run: |
+          for t in x86_64-linux aarch64-linux; do env PATH="$GITHUB_WORKSPACE/nox/bin" nox build -O fast --target $t examples/gallery.nox -o /tmp/gallery-$t; done
+          for t in x86_64-windows aarch64-macos wasm32-freestanding; do
+            for e in calculator live window; do nox build -O fast --target $t examples/$e.nox -o /tmp/$e-$t; done
+          done
+      - name: Quality bar
+        working-directory: plot
+        run: nox run ../nox/tools/library.nox -- --target x86_64-windows --target aarch64-macos --target wasm32-freestanding

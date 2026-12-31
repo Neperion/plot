@@ -1,0 +1,362 @@
+// The numbers of a mark, wherever the program keeps them: nothing is copied
+// or converted beforehand.
+//
+//   p.line(times&, values&);                        // slices, of any type of number
+//   p.line(plot.every(0.01), values&);              // 0, 0.01, 0.02...
+//   p.line(plot.field(rows, "time"), plot.field(rows, "temperature"));   // fields of structs
+//   p.bars(["Nox"&, "C"&]&, seconds&);              // names, one for each place
+//   p.line(plot.column(m.column(0)), ...);         // anything with `data`, `shape` and `strides`, as sci's arrays
+//
+// A name that isn't a field is an error when the program is compiled.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+math := std.math;
+Vec := builtin.Vec;
+
+export {
+    Column,
+    Even,
+    Strided,
+    Bounds,
+    Want,
+    BLOCK,
+    every,
+    field,
+    column,
+}
+
+// Numbers for a plot, wherever they are: a slice, a field of each struct in a
+// slice (`field`), a row of an array (`column`), even steps (`every`), or
+// names. Nothing is copied.
+Column := union {
+    f64: *[]f64,
+    f32: *[]f32,
+    i16: *[]i16,
+    u16: *[]u16,
+    i32: *[]i32,
+    u32: *[]u32,
+    i64: *[]i64,
+    u64: *[]u64,
+    u8: *[]u8,
+    usize: *[]usize,
+    names: *[]*str,
+    even: Even,
+    parts: Strided,
+};
+
+// Numbers that go up evenly, without an end: `every`.
+Even := struct { start: f64 = 0.0, step: f64 = 1.0 };
+
+Even.at := proc(this: *Self, i: usize) -> f64 { return this*.start + this*.step * f64.from(i) };
+
+// Numbers some way apart in memory: a field of structs, a column of a matrix.
+Strided := struct { at: [*]u8, len: usize, stride: isize, kind: Kind };
+Kind := union { f64:, f32:, i16:, u16:, i32:, u32:, i64:, u64:, u8:, usize: };
+
+// `start`, `start + step`, `start + 2 step`...: the times of samples taken evenly.
+every := proc(step: f64, start: f64 = 0.0) -> Column {
+    return .{ .even = .{ .start = start, .step = step } };
+};
+
+kind_of := proc(T: type) -> Kind {
+    if T == f64 {
+        return .f64;
+    } else if T == f32 {
+        return .f32;
+    } else if T == i16 {
+        return .i16;
+    } else if T == u16 {
+        return .u16;
+    } else if T == i32 {
+        return .i32;
+    } else if T == u32 {
+        return .u32;
+    } else if T == i64 {
+        return .i64;
+    } else if T == u64 {
+        return .u64;
+    } else if T == u8 {
+        return .u8;
+    } else {
+        builtin.require(T == usize, "a plot's numbers are f64, f32, or whole numbers of 8 to 64 bits");
+        return .usize;
+    }
+};
+
+with T: type {
+    // One field of each struct in a slice.
+    field := proc(rows: *[]T, name: compl str) -> Column {
+        for f: in T.fields {
+            if f.name&.eq(name&) {
+                return .{ .parts = .{
+                    .at = ([*]u8).from(rows.ptr) + isize.from(f.offset),
+                    .len = rows.len,
+                    .stride = T.size,
+                    .kind = kind_of(f.value_type),
+                } };
+            }
+        }
+        builtin.require(T.has.field(name), "the rows have no field of that name");
+        return .{ .even = .{ } };
+    };
+
+    // A row, a column or a whole vector of an array that says where its
+    // items are (`data`, `shape: [1]usize`, `strides: [1]isize`), as those of sci do.
+    column := proc(v: T) -> Column {
+        return items_apart(v.data, v.shape[0], v.strides[0]);
+    };
+}
+
+with I: type {
+    items_apart := proc(data: [*]I, len: usize, stride: isize) -> Column {
+        return .{ .parts = .{ .at = ([*]u8).from(data), .len = len, .stride = stride * I.size, .kind = kind_of(I) } };
+    };
+}
+
+// How many there are (null: endless).
+Column.len := proc(self: Self) -> ?usize {
+    switch self {
+        .f64 => s: do { return s.len }
+        .f32 => s: do { return s.len }
+        .i16 => s: do { return s.len }
+        .u16 => s: do { return s.len }
+        .i32 => s: do { return s.len }
+        .u32 => s: do { return s.len }
+        .i64 => s: do { return s.len }
+        .u64 => s: do { return s.len }
+        .u8 => s: do { return s.len }
+        .usize => s: do { return s.len }
+        .names => s: do { return s.len }
+        .parts => s: do { return s.len }
+        .even do { return null }
+    }
+};
+
+// One of them (names count 0, 1, 2...).
+Column.at := proc(self: Self, i: usize) -> f64 {
+    out: [1]f64 = undefined;
+    self.read(i, out mut&);
+    return out[0];
+};
+
+// As many numbers are read at once.
+BLOCK := 512;
+
+with T: type {
+    copy_run := proc(items: *[]T, out: *mut []f64) {
+        for x: in items, i: usize in 0.. { out[i]* = f64.from(x*) }
+    };
+}
+
+copy_apart := proc(T: type, s: Strided, from: usize, out: *mut []f64) {
+    p := s.at + isize.from(from) * s.stride;
+    for o: in out {
+        o* = f64.from((*T).from(p)*);
+        p += s.stride;
+    }
+};
+
+// `out.len` of them, from the `from`th on, as f64.
+Column.read := proc(self: Self, from: usize, out: *mut []f64) {
+    to := from + out.len;
+    switch self {
+        .f64 => s: do { std.mem.copy(out, s[from..to]) }
+        .f32 => s: do { copy_run(s[from..to], out) }
+        .i16 => s: do { copy_run(s[from..to], out) }
+        .u16 => s: do { copy_run(s[from..to], out) }
+        .i32 => s: do { copy_run(s[from..to], out) }
+        .u32 => s: do { copy_run(s[from..to], out) }
+        .i64 => s: do { copy_run(s[from..to], out) }
+        .u64 => s: do { copy_run(s[from..to], out) }
+        .u8 => s: do { copy_run(s[from..to], out) }
+        .usize => s: do { copy_run(s[from..to], out) }
+        .names do {
+            for o: in out, i: usize in from.. { o* = f64.from(i) }
+        }
+        .even => e: do {
+            for o: in out, i: usize in from.. { o* = e.start + e.step * f64.from(i) }
+        }
+        .parts => s: do {
+            switch s.kind {
+                .f64 do { copy_apart(f64, s, from, out) }
+                .f32 do { copy_apart(f32, s, from, out) }
+                .i16 do { copy_apart(i16, s, from, out) }
+                .u16 do { copy_apart(u16, s, from, out) }
+                .i32 do { copy_apart(i32, s, from, out) }
+                .u32 do { copy_apart(u32, s, from, out) }
+                .i64 do { copy_apart(i64, s, from, out) }
+                .u64 do { copy_apart(u64, s, from, out) }
+                .u8 do { copy_apart(u8, s, from, out) }
+                .usize do { copy_apart(usize, s, from, out) }
+            }
+        }
+    }
+};
+
+INF := f64.inf;
+
+// What a column's finite numbers span.
+Bounds := struct {
+    low: f64 = INF,              // (above `high`: there are none)
+    high: f64 = -INF,
+    positive: f64 = INF,         // the smallest above 0: where a logarithmic axis can start
+    below: usize = 0,            // how many are 0 or less, which have no place on it
+    partial: bool = false,       // there are some, but these two weren't asked for
+    rising: bool = true,         // each is at least the one before, and all are finite (false, too, when it wasn't asked for)
+    first: f64 = 0.0,            // (to put parts together)
+    last: f64 = 0.0,
+};
+
+// What is to be found out about a column beside its least and its greatest
+// number: each takes a look of its own.
+Want := struct { order: bool = false, positive: bool = false };
+
+Bounds.any := proc(self: Self) -> bool { return self.low <= self.high };
+
+// Takes one more number in.
+Bounds.add := proc(this: *mut Self, v: f64) {
+    if v - v != 0.0 { return }       // (infinite, or not a number)
+    this*.low = math.min(this*.low, v);
+    this*.high = math.max(this*.high, v);
+    if v > 0.0 { this*.positive = math.min(this*.positive, v) } else { this*.below += 1 }
+};
+
+// Takes what another spans in, whose numbers come after.
+Bounds.join := proc(this: *mut Self, b: Self) {
+    this*.rising = this*.rising and b.rising and (!this*.any() or !b.any() or b.first >= this*.last);
+    if !this*.any() { this*.first = b.first }
+    if b.any() { this*.last = b.last }
+    this*.low = math.min(this*.low, b.low);
+    this*.high = math.max(this*.high, b.high);
+    this*.positive = math.min(this*.positive, b.positive);
+    this*.below += b.below;
+    this*.partial = this*.partial or b.partial;
+};
+
+with T: type {
+    // The least and the greatest of a slice that isn't empty, many at a time.
+    // (What isn't a number is neither less nor greater than another.)
+    ends_of := proc(v: *[]T) -> (T, T) {
+        V := Vec(32 / T.size, T);
+        (from:, to:) = (T.inf, -T.inf) if T.is.float() else (T.max, T.min);
+        (low:, low2:) = (V.splat(from), V.splat(from));
+        (high:, high2:) = (V.splat(to), V.splat(to));
+        i: usize = 0;
+        while i + 2 * V.len <= v.len {
+            a := V.from(v[i..i + V.len]);
+            b := V.from(v[i + V.len..i + 2 * V.len]);
+            low = (a < low).select(a, low);
+            low2 = (b < low2).select(b, low2);
+            high = (a > high).select(a, high);
+            high2 = (b > high2).select(b, high2);
+            i += 2 * V.len;
+        }
+        least := (low < low2).select(low, low2).min();
+        most := (high > high2).select(high, high2).max();
+        for x: in v[i..] {
+            if x* < least { least = x* }
+            if x* > most { most = x* }
+        }
+        return (least, most);
+    };
+
+    // Whether each number is at least the one before, and is one.
+    is_rising := proc(v: *[]T) -> bool {
+        V := Vec(32 / T.size, T);
+        if v[0]* != v[0]* { return false }
+        i: usize = 1;
+        while i + V.len <= v.len {
+            if !(V.from(v[i..i + V.len]) >= V.from(v[i - 1..i - 1 + V.len])).all() { return false }
+            i += V.len;
+        }
+        for k: in i..v.len {
+            if !(v[k]* >= v[k - 1]*) { return false }
+        }
+        return true;
+    };
+
+    // The least number above 0, and how many aren't above it.
+    above_zero := proc(v: *[]T) -> (f64, usize) {
+        least := INF;
+        below: usize = 0;
+        for x: in v {
+            if x* > 0 { least = math.min(least, f64.from(x*)) } else if x* == x* { below += 1 }
+        }
+        return (least, below);
+    };
+
+    span_of := proc(v: *[]T, want: Want) -> Bounds {
+        if v.len == 0 { return .{ } }
+        b := Bounds{ .rising = false, .first = f64.from(v[0]*), .last = f64.from(v[v.len - 1]*) };
+        if want.order and is_rising(v) and b.first > -INF and b.last < INF {
+            b.rising = true;
+            (b.low, b.high) = (b.first, b.last);
+        } else {
+            (low:, high:) = ends_of(v);
+            (b.low, b.high) = (f64.from(low), f64.from(high));
+            if b.low == -INF or b.high == INF {
+                // (infinite numbers have no place: one by one)
+                b = .{ .first = b.first, .last = b.last };
+                for x: in v { b mut&.add(f64.from(x*)) }
+                b.rising = false;
+                return b;
+            }
+        }
+        if b.low > 0.0 {
+            b.positive = b.low;
+        } else if want.positive {
+            (b.positive, b.below) = above_zero(v);
+        } else {
+            b.partial = b.low <= b.high;
+        }
+        return b;
+    };
+}
+
+// What the numbers from `from` to `to` span.
+Column.bounds := proc(self: Self, from: usize, to: usize, want: Want = .{ }) -> Bounds {
+    if from >= to { return .{ } }
+    switch self {
+        .f64 => s: do { return span_of(s[from..to], want) }
+        .f32 => s: do { return span_of(s[from..to], want) }
+        .i16 => s: do { return span_of(s[from..to], want) }
+        .u16 => s: do { return span_of(s[from..to], want) }
+        .i32 => s: do { return span_of(s[from..to], want) }
+        .u32 => s: do { return span_of(s[from..to], want) }
+        .i64 => s: do { return span_of(s[from..to], want) }
+        .u64 => s: do { return span_of(s[from..to], want) }
+        .u8 => s: do { return span_of(s[from..to], want) }
+        .usize => s: do { return span_of(s[from..to], want) }
+        .even => e: do {
+            (a:, b:) = (e&.at(from), e&.at(to - 1));
+            all := Bounds{ .rising = (e.step >= 0.0 or to - from == 1) and a - a == 0.0 and b - b == 0.0, .first = a, .last = b };
+            all mut&.add(a);
+            all mut&.add(b);
+            if all.low > 0.0 or !all.any() { return all }
+            all.below = to - from;
+            if all.high <= 0.0 { return all }
+            // (the numbers of 0 or less are all at one end)
+            (low:, high:) = (from, to);
+            while low < high {
+                middle := low + (high - low) / 2;
+                if (e&.at(middle) > 0.0) == (a > 0.0) { low = middle + 1 } else { high = middle }
+            }
+            (all.positive, all.below) = (e&.at(low - 1), to - low) if a > 0.0 else (e&.at(low), low - from);
+            return all;
+        }
+        .names do { return .{ .low = f64.from(from), .high = f64.from(to - 1), .first = f64.from(from), .last = f64.from(to - 1) } }
+        .parts do {
+            all := Bounds{ };
+            buffer: [BLOCK]f64 = undefined;
+            at := from;
+            while at < to {
+                n := math.min(to - at, BLOCK);
+                self.read(at, buffer mut&[0..n]);
+                all mut&.join(span_of(buffer[0..n]&, want));
+                at += n;
+            }
+            return all;
+        }
+    }
+};

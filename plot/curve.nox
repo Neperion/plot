@@ -1,0 +1,269 @@
+// Curves of functions that the program gives: `p.curve(proc(x:) -> { ... })`.
+//
+// The function is asked where it is needed: once a pixel, and again between
+// two of them where it goes up or down a lot, so a steep part is a line and
+// not a staircase. Halving tells a steep line from a jump: halves of a line
+// get shorter, a jump stays as high however near one looks, and there the
+// curve is lifted. So 1/x and tan(x) have no false upright line.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+scale := import("scale.nox");
+figure := import("figure.nox");
+marks := import("marks.nox");
+pens := import("pen.nox");
+column := import("column.nox");
+machines := import("machine.nox");
+Scale := scale.Scale;
+Plot := figure.Plot;
+Note := figure.Note;
+Pen := pens.Pen;
+Machine := machines.Machine;
+
+export {
+    Sampler,
+    robust,
+}
+
+DEEPEST := 40;                       // halvings between two pixels
+MOST := 96;                          // values between two pixels, when they never settle
+
+Place := struct { x: f64, y: f64, py: f64, depth: u32 };
+
+// Asks for the function's values one by one: `while s.next() => x: { s.give(f(x)) }`.
+Sampler := struct {
+    pen: Pen,
+    sx: Scale,
+    sy: Scale,
+    step: f64,
+    count: usize,                    // pixels
+    i: usize = 0,
+    left: Place = undefined,
+    stack: [DEEPEST + 2]Place = undefined,
+    n: usize = 0,
+    asked: f64 = 0.0,
+    depth: u32 = 0,
+    spent: usize = 0,
+    begun: bool = false,
+    top: f64,
+    bottom: f64,
+    turned: bool = false,            // x of y
+    exact: ?*mut Machine = null,     // of a formula: it knows what lies between two places
+    root: u32 = 0,
+};
+
+Sampler.new := proc(pen: Pen, sx: Scale, sy: Scale, resolution: f64) -> Self {
+    size := math.fabs(sx.to - sx.from);
+    count := usize.from(math.clamp(math.ceil(size * math.min(resolution, 2.0)), 1.0, 20000.0));
+    return .{
+        .pen = pen,
+        .sx = sx,
+        .sy = sy,
+        .step = (sx.to - sx.from) / f64.from(count),
+        .count = count,
+        .top = math.min(sy.from, sy.to),
+        .bottom = math.max(sy.from, sy.to),
+    };
+};
+
+// Where the function is wanted next (null: it is drawn).
+Sampler.next := proc(this: *mut Self) -> ?f64 {
+    while true {
+        if this*.n == 0 {
+            if this*.i > this*.count { return null }
+            this*.asked = this*.sx&.value(this*.sx.from + this*.step * f64.from(this*.i));
+            this*.depth = 0;
+            this*.i += 1;
+            this*.spent = 0;
+            return this*.asked;
+        }
+        right := this*.stack[this*.n - 1];
+        if this.wants(right)? => middle: {
+            this*.asked = middle;
+            this*.depth = right.depth + 1;
+            this*.stack[this*.n - 1].depth = right.depth + 1;
+            this*.spent += 1;
+            return middle;
+        }
+        // from `left` to `right` it is a line, or a jump
+        this.go(right);
+        this*.left = right;
+        this*.n -= 1;
+    }
+    return null;
+};
+
+// The value at the place asked for.
+Sampler.give := proc(this: *mut Self, y: f64) {
+    p := Place{ .x = this*.asked, .y = y, .py = this*.sy&.place(y), .depth = this*.depth };
+    if !this*.begun {
+        this*.begun = true;
+        this*.left = p;
+        this.put(p);
+        return;
+    }
+    this*.stack[this*.n] = p;
+    this*.n += 1;
+};
+
+Sampler.put := proc(this: *mut Self, p: Place) {
+    along := this*.sx&.place(p.x);
+    if this*.turned { this*.pen mut&.to(p.py, along) } else { this*.pen mut&.to(along, p.py) }
+};
+
+// Everything that the formula comes to between two places.
+Sampler.between := proc(this: *Self, m: *mut Machine, a: Place, b: Place) -> machines.Range {
+    along := machines.Range{ .low = math.min(a.x, b.x), .high = math.max(a.x, b.x) };
+    return m.over(along, along, this*.root);
+};
+
+defined := proc(p: Place) -> bool { return p.py - p.py == 0.0 };
+
+// Whether, and where, the function is needed between `left` and here.
+Sampler.wants := proc(this: *Self, right: Place) -> ?f64 {
+    left := this*.left;
+    if right.depth >= DEEPEST - 1 or this*.n > DEEPEST or this*.spent >= MOST { return null }
+    middle := (left.x + right.x) * 0.5;
+    if middle == left.x or middle == right.x { return null }
+    if !defined(left) and !defined(right) { return null }
+    if defined(left) != defined(right) {
+        // the end of where it is defined, to a hundredth of a pixel or so
+        return middle if right.depth < 12 else null;
+    }
+    // (both far above or both far below: nothing to see)
+    if (left.py < this*.top and right.py < this*.top) or (left.py > this*.bottom and right.py > this*.bottom) { return null }
+    if math.fabs(right.py - left.py) > 3.0 { return middle }
+    // a peak too narrow for the pixels: a formula can't hide it
+    if this*.exact? => m: and right.depth < 10 {
+        all := this.between(m, left, right);
+        (p:, q:) = (this*.sy&.place(all.low), this*.sy&.place(all.high));
+        if math.min(p, q) < math.min(left.py, right.py) - 3.0 or math.max(p, q) > math.max(left.py, right.py) + 3.0 { return middle }
+    }
+    return null;
+};
+
+Sampler.go := proc(this: *mut Self, right: Place) {
+    pen := this*.pen mut&;
+    if !defined(right) {
+        pen.lift();
+        return;
+    }
+    // still as high after so many halvings: a jump
+    if defined(this*.left) and math.fabs(right.py - this*.left.py) > 3.0 and right.depth >= 20 {
+        joined := false;
+        if this*.exact? => m: { joined = this.between(m, this*.left, right).smooth }
+        if !joined { pen.lift() }
+    }
+    this.put(right);
+};
+
+// ---------------------------------------------------------------- heights
+
+// What part of the values a plot should show when nobody says: all of them,
+// but where a curve runs away to infinity, only as much as shows the rest.
+robust := proc(values: *mut []f64) -> column.Bounds {
+    all := column.Bounds{ };
+    n: usize = 0;
+    for v: in values {
+        if v* - v* == 0.0 {
+            all mut&.add(v*);
+            values[n]* = v*;
+            n += 1;
+        }
+    }
+    if n < 8 { return all }
+    std.sort.sort(values[0..n]);
+    (low:, high:) = (values[n / 20]*, values[n - 1 - n / 20]*);
+    middle := (values[n / 4]*, values[n * 3 / 4]*);
+    size := math.max(high - low, 0.0);
+    if size > 8.0 * (middle.1 - middle.0) and middle.1 > middle.0 {
+        // (a pole: most of it is near, some very far)
+        size = 4.0 * (middle.1 - middle.0);
+        (low, high) = (middle.0 - size * 0.5, middle.1 + size * 0.5);
+    }
+    out := column.Bounds{ };
+    if all.high - all.low > 3.0 * size and size > 0.0 {
+        out mut&.add(math.max(all.low, low - size * 0.25));
+        out mut&.add(math.min(all.high, high + size * 0.25));
+        out.positive = all.positive;
+        return out;
+    }
+    return all;
+};
+
+// Looks at a curve before it is drawn, to know how high it goes.
+Heights := struct { values: *mut []f64, i: usize = 0, sx: Scale };
+
+Heights.next := proc(this: *Self) -> ?f64 {
+    if this*.i >= this*.values.len { return null }
+    t := (f64.from(this*.i) + 0.5) / f64.from(this*.values.len);
+    return this*.sx&.value(this*.sx.from + (this*.sx.to - this*.sx.from) * t);
+};
+
+Heights.give := proc(this: *mut Self, y: f64) {
+    this*.values[this*.i]* = y;
+    this*.i += 1;
+};
+
+// The curve of a function over all that the plot shows, however far one
+// moves or zooms. Where the function has no value (`f64.nan`), or jumps,
+// there is a gap.
+Plot.curve := proc(this: *mut Self, f: proc(x: f64) -> f64, name: Format = "", look: marks.LineLook = .{ }) {
+    m := this.begin_curve(name, look)? orelse return;
+    if this*.fig*.stage == .sample {
+        h := this.heights(this*.sx)? orelse return;
+        while h&.next()? => x: { h mut&.give(f(x)) }
+        this.end_heights(h mut&, this*.ay mut&);
+        return;
+    }
+    s := this.sampler(look);
+    while s mut&.next()? => x: { s mut&.give(f(x)) }
+    this.end_curve(m, s mut&, look);
+    if this.under_pointer()? => x: { this.hover(m*.name, this.color_of(m, look.color), x, f(x)) }
+};
+
+// (For the curves.) The number on the horizontal axis under a window's
+// pointer.
+Plot.under_pointer := proc(this: *Self) -> ?f64 {
+    p := this*.fig*.pointer? orelse return null;
+    if !this*.plane.has(p) { return null }
+    return this*.sx&.value(f64.from(p[0]));
+};
+
+// (For the curves.) Counts a curve; null when it isn't to be looked at in
+// this round.
+Plot.begin_curve := proc(this: *mut Self, name: Format, look: marks.LineLook) -> ?*mut Note {
+    m := this.mark(name, look.color, .dash if look.dashed else .line)? orelse return null;
+    this*.has_curves = true;
+    if this*.fig*.stage == .measure or this*.fig*.stage == .closer { return null }
+    return m;
+};
+
+// (For the curves.) Heights to collect while a curve is sampled, so that the
+// axis can hold it.
+Plot.heights := proc(this: *mut Self, along: Scale) -> ?Heights {
+    fig := this*.fig;
+    n := usize.from(math.clamp(math.fabs(along.to - along.from), 64.0, 4096.0));
+    return .{ .values = fig.got(fig*.a.alloc(f64, n))? orelse return null, .sx = along };
+};
+
+// (For the curves.) Gives the collected heights to an axis, without what a
+// pole shoots up to.
+Plot.end_heights := proc(_: *mut Self, h: *mut Heights, axis: *mut figure.AxisState) {
+    b := robust(h*.values);
+    axis*.curves mut&.join(b);
+    if b.any() { axis*.room = true }
+};
+
+// (For the curves.) Looks at a curve as finely as the picture needs.
+Plot.sampler := proc(this: *mut Self, look: marks.LineLook) -> Sampler {
+    fig := this*.fig;
+    pen := Pen.new(fig*.s mut&, this*.plane, (look.width? orelse fig*.theme.line) + 2.0);
+    return Sampler.new(pen, this*.sx, this*.sy, fig*.resolution);
+};
+
+// (For the curves.) Draws what the sampler found.
+Plot.end_curve := proc(this: *mut Self, m: *Note, s: *mut Sampler, look: marks.LineLook) {
+    this.ink(s*.pen mut&, this.color_of(m, look.color, look.opacity), look.width? orelse this*.fig*.theme.line, look.dashed);
+    this.ends_at(m, s*.pen&);
+};

@@ -1,0 +1,1133 @@
+// What a plot can show: lines, points, bars, areas, histograms, errors,
+// heatmaps, and lines and texts that point something out. Each is a call on
+// the plot; the last argument, `.{ .width = 3 }`, says how it looks, and
+// each has only the choices that mean something for it.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+column := import("column.nox");
+scale := import("scale.nox");
+scene := import("scene.nox");
+color := import("color.nox");
+figure := import("figure.nox");
+pens := import("pen.nox");
+Color := color.Color;
+Column := column.Column;
+Bounds := column.Bounds;
+Plot := figure.Plot;
+Figure := figure.Figure;
+Note := figure.Note;
+Span := figure.Span;
+Pen := pens.Pen;
+
+export {
+    AreaLook,
+    BarLook,
+    HeatLook,
+    HistogramLook,
+    LineLook,
+    NoteLook,
+    PointLook,
+    short,
+}
+
+// How a line looks.
+LineLook := struct {
+    color: ?Color = null,            // null: the next of the theme's
+    width: ?f32 = null,
+    dashed: bool = false,
+    steps: bool = false,             // level until the next point, as a count or a price is
+    opacity: f32 = 1.0,
+};
+
+// How points look, and what their colours say.
+PointLook := struct {
+    color: ?Color = null,
+    size: ?f32 = null,               // the radius
+    shape: scene.Shape = .circle,
+    opacity: ?f32 = null,
+    color_by: ?Column = null,        // a number for each point, shown by a colour map
+    map: color.Map = .sequential,
+    label: *str = ""&,               // what `color_by` counts
+};
+
+// How bars look, and how several rows of them share their places.
+BarLook := struct {
+    color: ?Color = null,
+    stacked: bool = false,           // on the bars before, not beside them
+    across: bool = false,            // lying, for long names
+    values: bool = false,            // each says its number
+};
+
+// How an area looks.
+AreaLook := struct {
+    color: ?Color = null,
+    opacity: f32 = 0.16,
+    line: bool = true,               // the edge drawn (of `area`)
+};
+
+// How a histogram counts, and how it looks.
+HistogramLook := struct {
+    color: ?Color = null,
+    bins: usize = 0,                 // about how many (0: as many as the data allows)
+    step: ?f64 = null,               // or how wide each is
+    share: bool = false,             // the density: the areas add up to 1, so a curve can be laid over it
+};
+
+// Where a table of numbers lies, and which colours it has.
+HeatLook := struct {
+    x: ?Span = null,                 // where the first column begins and the last ends (null: 0 to their number)
+    y: ?Span = null,                 // the same for the rows, the first of which is at the start of the axis
+    map: color.Map = .sequential,
+    from: ?f64 = null,               // the numbers at the ends of the colours
+    to: ?f64 = null,
+};
+
+// How a note looks: with a dot at its place, or without.
+NoteLook := struct { dot: bool = true, color: ?Color = null };
+
+// ---------------------------------------------------------------- numbers
+
+// What a column spans, looked at on every core when it is long.
+Figure.bounds := proc(this: *mut Self, c: Column, n: usize, want: column.Want = .{ }) -> Bounds {
+    pool := pens.threads_for(n, this*.pool)? orelse return c.bounds(0, n, want);
+    PART := 65536;
+    parts := this.got(this*.a.alloc(Bounds, (n + PART - 1) / PART))? orelse return .{ };
+    job := BoundsJob{ .c = c, .want = want, .out = parts, .part = PART };
+    _ = pool.each(n, PART, some_bounds, job&);
+    all := Bounds{ };
+    for p: in parts { all mut&.join(p*) }
+    return all;
+};
+
+BoundsJob := struct { c: Column, want: column.Want, out: *mut []Bounds, part: usize };
+
+some_bounds := proc(from: usize, to: usize, j: *BoundsJob) { j*.out[from / j*.part]* = j*.c.bounds(from, to, j*.want) };
+
+// Takes the numbers that a mark has along an axis into account for its range:
+// in the first round, and once more when it turned out to be logarithmic,
+// which `body` may say after its marks. Gives whether they rise, where that
+// is asked.
+Plot.span := proc(this: *mut Self, across: bool, c: Column, n: usize, order: bool = false) -> bool {
+    fig := this*.fig;
+    axis := this*.ax mut& if across else this*.ay mut&;
+    log := axis*.axis.scale == .log;
+    if fig*.stage == .closer and !log { return false }
+    // (what a window shows is known: nothing is to be looked for)
+    if !order and !log and (this*.view_x if across else this*.view_y) != null { return false }
+    b := fig.bounds(c, n, .{ .order = order, .positive = log });
+    axis*.data mut&.join(b);
+    if log { fig*.left_out += b.below }
+    return b.rising;
+};
+
+// A column of names becomes the places of those names: a name has one place,
+// in whatever order and however often it comes.
+Plot.places := proc(this: *mut Self, axis: *mut figure.AxisState, c: Column) -> ?Column {
+    if c != .names { return c }
+    names := c.names;
+    fig := this*.fig;
+    list := List(*str){ };
+    if axis*.names? => known: { fig.keep(list mut&.extend(fig*.a, known)) }
+    out := fig.got(fig*.a.alloc(f64, names.len))? orelse return null;
+    for n: in names, i: usize in 0.. {
+        at: ?usize = null;
+        for k: in list.elems, j: usize in 0.. {
+            if k*.eq(n*) {
+                at = j;
+                break;
+            }
+        }
+        if at == null {
+            at = list.elems.len;
+            fig.keep(list mut&.append(fig*.a, fig.text(n**)));
+        }
+        out[i]* = f64.from(at?);
+    }
+    axis*.names = list.elems;
+    return .{ .f64 = out };
+};
+
+// A number as a person would say it: three digits, thin spaces, no zeros at the end.
+short := proc(a: Allocator, v: f64) -> Result(AllocError, *str) {
+    if v == 0.0 or v - v != 0.0 { return "0"& if v == 0.0 else "–"& }
+    size := math.floor(math.log10(math.fabs(v)));
+    step := math.pow(10.0, math.min(size - 2.0, 0.0));
+    n := math.round(v / step);
+    // (12.50 is 12.5)
+    while step < 1.0 and math.fabs(n - math.round(n / 10.0) * 10.0) < 0.5 {
+        n = math.round(n / 10.0);
+        step *= 10.0;
+    }
+    return scale.number(a, n * step, step, math.fabs(v));
+};
+
+// (For the marks.) Where two numbers are in the picture; not a number for
+// what has no place on a logarithmic axis.
+Plot.at := proc(this: *Self, x: f64, y: f64) -> [2]f64 { return [this*.sx&.place(x), this*.sy&.place(y)] };
+
+// The mark's colour.
+Plot.color_of := proc(this: *Self, m: *Note, chosen: ?Color, opacity: f32 = 1.0) -> Color {
+    return color.fade(chosen? orelse this*.fig.series(m*.slot), opacity);
+};
+
+// ---------------------------------------------------------------- lines
+
+// A line from point to point, in their order. A value that isn't a number is
+// a gap. Any number of points may come: what can't be seen isn't drawn, and
+// what can is not lost.
+Plot.line := proc(this: *mut Self, x: Column, y: Column, name: Format = "", look: LineLook = .{ }) {
+    fig := this*.fig;
+    m := this.mark(name, look.color, .dash if look.dashed else .line)? orelse return;
+    xs := this.places(this*.ax mut&, x)? orelse return;
+    n := this.length([xs, y]&)? orelse return;
+    switch fig*.stage {
+        .measure do {
+            m*.rising = this.span(true, xs, n, true);
+            _ = this.span(false, y, n);
+            this*.ay.room = true;
+        }
+        .closer do {
+            _ = this.span(true, xs, n);
+            _ = this.span(false, y, n);
+        }
+        .sample do { }
+        .draw do {
+            c := this.color_of(m, look.color, look.opacity);
+            width := look.width? orelse fig*.theme.line;
+            pen := Pen.new(fig*.s mut&, this*.plane, width + 2.0);
+            this.trace(pen mut&, xs, y, n, m*.rising, look.steps);
+            this.ink(pen mut&, c, width, look.dashed);
+            this.ends_at(m, pen mut&);
+            this.hover_line(m, xs, y, n, c);
+        }
+    }
+};
+
+// Follows the points with the pen: each of them, or four a pixel column.
+Plot.trace := proc(this: *mut Self, pen: *mut Pen, x: Column, y: Column, n: usize, rising: bool, steps: bool) {
+    fig := this*.fig;
+    run := pens.seen(x, n, this*.sx.low, this*.sx.high) if rising else pens.Run{ .from = 0, .to = n };
+    count := run.to - run.from;
+    columns := f64.from(this*.plane.w) * fig*.resolution;
+    if rising and f64.from(count) > columns * 4.0 {
+        step := 1.0 / fig*.resolution;
+        cells := fig.got(pens.cells(fig*.a, x, y, run, this*.sx&, step, pens.threads_for(count, fig*.pool)))? orelse return;
+        way := 1.0 if this*.sx.to > this*.sx.from else -1.0;
+        for c: in cells, i: usize in 0.. {
+            if !c*.any {
+                if c*.gap { pen.lift() }
+                continue;
+            }
+            px := this*.sx.from + way * step * (f64.from(i) + 0.5);
+            (first:, low:, high:, last:) = (this*.sy&.place(c*.first), this*.sy&.place(c*.low), this*.sy&.place(c*.high), this*.sy&.place(c*.last));
+            pen.to(px, first);
+            if c*.high > c*.low {
+                // up and down once, not there and back: the ink is the same
+                pen.lift();
+                pen.to(px, low);
+                pen.to(px, high);
+                pen.lift();
+                pen.to(px, last);
+            }
+        }
+        return;
+    }
+    bx: [column.BLOCK]f64 = undefined;
+    ys: [column.BLOCK]f64 = undefined;
+    at := run.from;
+    before := f64.nan;
+    while at < run.to {
+        k := math.min(column.BLOCK, run.to - at);
+        x.read(at, bx mut&[0..k]);
+        y.read(at, ys mut&[0..k]);
+        for i: in 0..k {
+            p := this.at(bx[i], ys[i]);
+            if steps and before == before { pen.to(p[0], before) }
+            pen.to(p[0], p[1]);
+            before = p[1];
+        }
+        at += k;
+    }
+};
+
+// Draws what the pen went over.
+Plot.ink := proc(this: *mut Self, pen: *mut Pen, c: Color, width: f32, dashed: bool) {
+    fig := this*.fig;
+    if pen*.failed { fig.fail(.out_of_memory) }
+    if pen.count() == 0 { return }
+    fig.keep(fig*.s mut&.add(.{ .lines = .{ .first = pen*.first, .count = pen.count(), .color = c, .width = width, .dash = width * 3.0 if dashed else 0.0 } }));
+};
+
+// Where a line ends, for its name (`p.legend(.ends)`).
+Plot.ends_at := proc(this: *mut Self, m: *Note, pen: *Pen) {
+    last: ?[2]f32 = null;
+    for p: in this*.fig*.s.points.elems[pen*.first..] {
+        // (the points may come in any order: the one furthest right)
+        if !scene.is_break(p*) and p*[1] >= this*.plane.y and p*[1] <= this*.plane.y + this*.plane.h and (last == null or p*[0] >= last?[0]) { last = p* }
+    }
+    for e: in this*.entries.elems {
+        if last? => p: and e*.name.eq(m*.name) { e*.end = p[1] }
+    }
+};
+
+// The line's value under the pointer, for the readout.
+Plot.hover_line := proc(this: *mut Self, m: *Note, x: Column, y: Column, n: usize, c: Color) {
+    fig := this*.fig;
+    p := fig*.pointer? orelse return;
+    if !this*.plane.has(p) or !m*.rising or n == 0 { return }
+    v := this*.sx&.value(f64.from(p[0]));
+    i := math.min(pens.place(x, n, v), n - 1);
+    if i > 0 and math.fabs(x.at(i - 1) - v) < math.fabs(x.at(i) - v) { i -= 1 }
+    // (a line that ends far from the pointer has nothing to say there)
+    if math.fabs(this*.sx&.place(x.at(i)) - f64.from(p[0])) > 30.0 and (i == 0 or i == n - 1) { return }
+    this.hover(m*.name, c, x.at(i), y.at(i));
+};
+
+// (For the marks.) Something lies under the pointer: a readout for a window.
+Plot.hover := proc(this: *mut Self, name: *str, c: Color, x: f64, y: f64) {
+    at := this.at(x, y);
+    if at[0] != at[0] or at[1] != at[1] { return }
+    p: [2]f32 = [f32.from(at[0]), f32.from(at[1])];
+    if !this*.plane.has(p) { return }
+    this*.fig.keep(this*.fig*.hovers mut&.append(this*.fig*.a, .{ .name = name, .color = c, .x = x, .y = y, .at = p }));
+};
+
+// ---------------------------------------------------------------- points
+
+// A point that a person can drag in a window: `at` follows the pointer, and
+// what is made from it with it. In a file it is a point like any other.
+Plot.handle := proc(this: *mut Self, at: *mut [2]f64, name: Format = "", look: PointLook = .{ }) {
+    fig := this*.fig;
+    i := fig*.handles;
+    fig*.handles += 1;
+    // (moved in the first round, so that all that is drawn agrees)
+    if fig*.stage == .measure {
+        if fig*.grab? => g: and g.handle == i { at* = g.to }
+    }
+    m := this.mark(name, look.color, .{ .dot = look.shape })? orelse return;
+    (x:, y:) = (at*[0], at*[1]);
+    if fig*.stage != .draw {
+        this*.ax.data mut&.add(x);
+        this*.ay.data mut&.add(y);
+        this*.ax.room = true;
+        this*.ay.room = true;
+        return;
+    }
+    p := this.at(x, y);
+    q: [2]f32 = [f32.from(p[0]), f32.from(p[1])];
+    if !this*.plane.has(q) { return }
+    c := this.color_of(m, look.color);
+    radius := look.size? orelse fig*.theme.marker + 1.5;
+    held := fig*.grab != null and fig*.grab?.handle == i;
+    if fig*.pointer? => at_pointer: and math.hypot(p[0] - f64.from(at_pointer[0]), p[1] - f64.from(at_pointer[1])) < 14.0 { fig*.near = i }
+    if held or (fig*.near != null and fig*.near? == i) { this.dot(q, color.fade(c, 0.25), radius + 7.0, look.shape, 0.0) }
+    this.dot(q, c, radius, look.shape, 1.5);
+};
+
+// (For the marks.) One marker.
+Plot.dot := proc(this: *mut Self, at: [2]f32, c: Color, radius: f32, shape: scene.Shape, ring: f32) {
+    first := this*.fig*.s.points.elems.len;
+    this*.fig.keep(this*.fig*.s mut&.point(at[0], at[1]));
+    this.draw_dots(first, 1, c, radius, shape, ring);
+};
+
+// More points than this are shown by how many there are at each place.
+CROWD := 20000;
+
+// A marker at each point. Many are drawn smaller, and a crowd as a picture
+// of how dense it is, so that a million points don't end up as one blot.
+Plot.points := proc(this: *mut Self, x: Column, y: Column, name: Format = "", look: PointLook = .{ }) {
+    fig := this*.fig;
+    m := this.mark(name, look.color, .{ .dot = look.shape })? orelse return;
+    xs := this.places(this*.ax mut&, x)? orelse return;
+    n := this.length([xs, y]&)? orelse return;
+    if look.color_by? => key: {
+        if key.len()? => k: and k != n {
+            fig.fail(.different_lengths);
+            return;
+        }
+    }
+    switch fig*.stage {
+        .measure do {
+            m*.rising = this.span(true, xs, n, true);
+            _ = this.span(false, y, n);
+            this*.ax.room = true;
+            this*.ay.room = true;
+            if look.color_by? => key: { this.heat_of(fig.bounds(key, n), look.map, null, null, fig.text(look.label*)) }
+        }
+        .closer do {
+            _ = this.span(true, xs, n);
+            _ = this.span(false, y, n);
+        }
+        .sample do { }
+        .draw do {
+            c := this.color_of(m, look.color);
+            if n > CROWD and look.color_by == null {
+                this.crowd(xs, y, n, c);
+                return;
+            }
+            many := n > 1000;
+            radius := look.size? orelse (1.8 if many else fig*.theme.marker);
+            ring: f32 = 0.0 if many or look.shape == .cross else 1.5;
+            c = color.fade(c, look.opacity? orelse (0.7 if many else 1.0));
+            reach := f64.from(radius + ring);
+            plane := this*.plane;
+            first := fig*.s.points.elems.len;
+            nearest := (f64.from(24.0), usize.from(0), false);
+            for i: in 0..n {
+                p := this.at(xs.at(i), y.at(i));
+                if !(p[0] >= f64.from(plane.x) - reach and p[0] <= f64.from(plane.x + plane.w) + reach and p[1] >= f64.from(plane.y) - reach and p[1] <= f64.from(plane.y + plane.h) + reach) { continue }
+                if fig*.pointer? => q: {
+                    d := math.hypot(p[0] - f64.from(q[0]), p[1] - f64.from(q[1]));
+                    if d < nearest.0 { nearest = (d, i, true) }
+                }
+                fig.keep(fig*.s mut&.point(f32.from(p[0]), f32.from(p[1])));
+                if look.color_by? => key: {
+                    this.draw_dots(first, 1, color.fade(this.heat_color(key.at(i)), look.opacity? orelse 1.0), radius, look.shape, ring);
+                    first += 1;
+                }
+            }
+            if look.color_by == null { this.draw_dots(first, fig*.s.points.elems.len - first, c, radius, look.shape, ring) }
+            if nearest.2 { this.hover(m*.name, c, xs.at(nearest.1), y.at(nearest.1)) }
+        }
+    }
+};
+
+// (For the marks.) Markers at the last `count` points of the scene, with a
+// ring of the paper's colour.
+Plot.draw_dots := proc(this: *mut Self, first: usize, count: usize, c: Color, radius: f32, shape: scene.Shape, ring: f32) {
+    if count == 0 { return }
+    fig := this*.fig;
+    fig.keep(fig*.s mut&.add(.{ .marks = .{ .first = first, .count = count, .color = c, .radius = radius, .shape = shape, .ring = fig*.theme.paper, .ring_width = ring } }));
+};
+
+CrowdJob := struct { x: Column, y: Column, n: usize, plot: *Plot, width: usize, height: usize, step: f64, counts: *mut []u32, part: usize };
+
+// How many points fall on each little square, as a picture.
+Plot.crowd := proc(this: *mut Self, x: Column, y: Column, n: usize, c: Color) {
+    fig := this*.fig;
+    step := 1.5;
+    plane := this*.plane;
+    (w:, h:) = (usize.from(math.ceil(f64.from(plane.w) / step)), usize.from(math.ceil(f64.from(plane.h) / step)));
+    // each part of the points is counted apart, and the parts added up
+    parts := math.clamp(n / 200000, 1, 16);
+    part := (n + parts - 1) / parts;
+    counts := fig.got(fig*.a.alloc(u32, w * h * parts))? orelse return;
+    std.mem.set(counts, 0);
+    job := CrowdJob{ .x = x, .y = y, .n = n, .plot = this, .width = w, .height = h, .step = step, .counts = counts, .part = part };
+    if fig*.pool? => p: and parts > 1 {
+        _ = p.each(n, part, count_crowd, job&);
+    } else {
+        for i: in 0..parts { count_crowd(i * part, math.min(n, (i + 1) * part), job&) }
+    }
+    most: u32 = 1;
+    for i: in 0..w * h {
+        for k: in 1..parts { counts[i]* += counts[k * w * h + i]* }
+        most = math.max(most, counts[i]*);
+    }
+    pixels := fig.got(fig*.a.alloc(Color, w * h))? orelse return;
+    // (each square's own logarithm: a few points stay visible beside a thousand)
+    top := math.log(1.0 + f32.from(most));
+    for i: in 0..w * h {
+        k := math.log(1.0 + f32.from(counts[i]*)) / top;
+        pixels[i]* = color.fade(c, 0.25 + 0.75 * k) if counts[i]* > 0 else figure.NO_COLOR;
+    }
+    fig.keep(fig*.s mut&.add(.{ .picture = .{ .at = .{ .x = plane.x, .y = plane.y, .w = f32.from(f64.from(w) * step), .h = f32.from(f64.from(h) * step) }, .width = w, .height = h, .pixels = pixels, .smooth = false } }));
+};
+
+count_crowd := proc(from: usize, to: usize, j: *CrowdJob) {
+    out := j*.counts[from / j*.part * j*.width * j*.height..][0..j*.width * j*.height];
+    bx: [column.BLOCK]f64 = undefined;
+    ys: [column.BLOCK]f64 = undefined;
+    (x0:, y0:) = (f64.from(j*.plot*.plane.x), f64.from(j*.plot*.plane.y));
+    at := from;
+    while at < to {
+        k := math.min(column.BLOCK, to - at);
+        j*.x.read(at, bx mut&[0..k]);
+        j*.y.read(at, ys mut&[0..k]);
+        for i: in 0..k {
+            p := j*.plot.at(bx[i], ys[i]);
+            (u:, v:) = ((p[0] - x0) / j*.step, (p[1] - y0) / j*.step);
+            if !(u >= 0.0 and v >= 0.0 and u < f64.from(j*.width) and v < f64.from(j*.height)) { continue }
+            out[usize.from(v) * j*.width + usize.from(u)]* += 1;
+        }
+        at += k;
+    }
+};
+
+// ---------------------------------------------------------------- areas
+
+// The area between a line and 0.
+Plot.area := proc(this: *mut Self, x: Column, y: Column, name: Format = "", look: AreaLook = .{ }) {
+    this.between(x, .{ .even = .{ .step = 0.0 } }, y, name, look, true);
+};
+
+// The area between two lines: a range, such as the least and the most, or
+// how sure a value is.
+Plot.band := proc(this: *mut Self, x: Column, low: Column, high: Column, name: Format = "", look: AreaLook = .{ .line = false }) {
+    this.between(x, low, high, name, look, false);
+};
+
+// (For the marks.) What `area` and `band` share.
+Plot.between := proc(this: *mut Self, x: Column, low: Column, high: Column, name: Format, look: AreaLook, foot: bool) {
+    fig := this*.fig;
+    m := this.mark(name, look.color, .box)? orelse return;
+    xs := this.places(this*.ax mut&, x)? orelse return;
+    n := this.length([xs, low, high]&)? orelse return;
+    switch fig*.stage {
+        .measure do {
+            m*.rising = this.span(true, xs, n, true);
+            _ = this.span(false, high, n);
+            if foot { this*.ay.foot = true } else { _ = this.span(false, low, n) }
+            this*.ay.room = true;
+        }
+        .closer do {
+            _ = this.span(true, xs, n);
+            _ = this.span(false, high, n);
+            if !foot { _ = this.span(false, low, n) }
+        }
+        .sample do { }
+        .draw do {
+            c := this.color_of(m, look.color);
+            this.draw_between(xs, low, high, n, m*.rising, color.fade(c, look.opacity));
+            if look.line {
+                pen := Pen.new(fig*.s mut&, this*.plane, fig*.theme.line + 2.0);
+                this.trace(pen mut&, xs, high, n, m*.rising, false);
+                this.ink(pen mut&, c, fig*.theme.line, false);
+            }
+            this.hover_line(m, xs, high, n, c);
+        }
+    }
+};
+
+// (For the marks.) The area between two columns, in pieces where one has a
+// gap.
+Plot.draw_between := proc(this: *mut Self, x: Column, low: Column, high: Column, n: usize, rising: bool, c: Color) {
+    fig := this*.fig;
+    rows := List([3]f32){ };         // across, one edge, the other
+    run := pens.seen(x, n, this*.sx.low, this*.sx.high) if rising else pens.Run{ .from = 0, .to = n };
+    count := run.to - run.from;
+    // (nothing is lost by moving what is far outside to just outside)
+    (left:, right:) = (this*.plane.x - 4.0, this*.plane.x + this*.plane.w + 4.0);
+    (top:, bottom:) = (this*.plane.y - 4.0, this*.plane.y + this*.plane.h + 4.0);
+    // (on a logarithmic axis what ends at 0 or less goes down to the axis's end)
+    up := proc(v: f64) -> f32 {
+        to := this*.sy&.place(v) if this*.sy.kind == .linear or v > 0.0 else this*.sy.from;
+        return f32.from(math.clamp(to, f64.from(top), f64.from(bottom)));
+    };
+    foot := up(0.0);
+    put := proc(px: f64, a: f32, b: f32) { fig.keep(rows mut&.append(fig*.a, [f32.from(math.clamp(px, f64.from(left) - 1.0e6, f64.from(right) + 1.0e6)), a, b])) };
+    if rising and f64.from(count) > f64.from(this*.plane.w) * fig*.resolution * 4.0 {
+        step := 1.0 / fig*.resolution;
+        pool := pens.threads_for(count, fig*.pool);
+        below := fig.got(pens.cells(fig*.a, x, low, run, this*.sx&, step, pool))? orelse return;
+        above := fig.got(pens.cells(fig*.a, x, high, run, this*.sx&, step, pool))? orelse return;
+        way := 1.0 if this*.sx.to > this*.sx.from else -1.0;
+        for b: in below, t: in above, i: usize in 0.. {
+            if !b*.any or !t*.any { continue }
+            put(this*.sx.from + way * step * (f64.from(i) + 0.5), up(b*.low), up(t*.high));
+        }
+        this.flush(rows mut&, c);
+        return;
+    }
+    for i: in run.from..run.to {
+        (px:, b:, t:) = (this*.sx&.place(x.at(i)), low.at(i), high.at(i));
+        if px != px or b != b or t != t {
+            this.flush(rows mut&, c);
+            continue;
+        }
+        put(px, foot if low == .even and b == 0.0 else up(b), up(t));
+    }
+    this.flush(rows mut&, c);
+};
+
+// One piece of an area: up along one edge, back along the other.
+Plot.flush := proc(this: *mut Self, rows: *mut List([3]f32), c: Color) {
+    fig := this*.fig;
+    s := fig*.s mut&;
+    if rows*.elems.len >= 2 {
+        first := s*.points.elems.len;
+        for r: in rows*.elems { fig.keep(s.point(r*[0], r*[2])) }
+        for i: in 0..rows*.elems.len {
+            r := rows*.elems[rows*.elems.len - 1 - i]*;
+            fig.keep(s.point(r[0], r[1]));
+        }
+        fig.keep(s.add(.{ .area = .{ .first = first, .count = s*.points.elems.len - first, .color = c } }));
+    }
+    rows.clear();
+};
+
+// The box between two places across and two down. (What reaches far beyond
+// the plot ends a little outside it.)
+Plot.box := proc(this: *Self, x0: f64, x1: f64, y0: f64, y1: f64) -> scene.Rect {
+    near := proc(v: f64, from: f32, size: f32) -> f32 { return f32.from(math.clamp(v, f64.from(from) - 1000.0, f64.from(from + size) + 1000.0)) };
+    p := this*.plane;
+    (left:, right:) = (near(math.min(x0, x1), p.x, p.w), near(math.max(x0, x1), p.x, p.w));
+    (top:, bottom:) = (near(math.min(y0, y1), p.y, p.h), near(math.max(y0, y1), p.y, p.h));
+    return .{ .x = left, .y = top, .w = right - left, .h = bottom - top };
+};
+
+// ---------------------------------------------------------------- bars
+
+// A bar for each number, from 0: a bar's length is what it says, so its axis
+// can't begin elsewhere. Marks with the same places stand beside each other,
+// or on each other with `.stacked`; there is nothing to work out.
+Plot.bars := proc(this: *mut Self, x: Column, y: Column, name: Format = "", look: BarLook = .{ }) {
+    fig := this*.fig;
+    m := this.mark(name, look.color, .box)? orelse return;
+    if fig*.stage == .measure { this*.across = look.across }
+    places := this*.ay mut& if look.across else this*.ax mut&;
+    lengths := this*.ax mut& if look.across else this*.ay mut&;
+    xs := this.places(places, x)? orelse return;
+    n := this.length([xs, y]&)? orelse return;
+    // the sums so far, up and down
+    size := places*.names?.len if places*.names != null else n;
+    up := this.sums(this*.stack_up mut&, size)? orelse return;
+    down := this.sums(this*.stack_down mut&, size)? orelse return;
+    if fig*.stage == .measure {
+        b := xs.bounds(0, n, .{ .positive = true });
+        m*.gap = f64.inf;
+        for i: in 1..n {
+            d := math.fabs(xs.at(i) - xs.at(i - 1));
+            if d > 0.0 { m*.gap = math.min(m*.gap, d) }
+        }
+        if m*.gap == f64.inf { m*.gap = 1.0 }
+        // (half a step on each side for the outer bars)
+        b.low -= m*.gap * 0.5;
+        b.high += m*.gap * 0.5;
+        places*.data mut&.join(b);
+        lengths*.foot = true;
+        lengths*.room = true;
+        lengths*.words = lengths*.words or (look.values and look.across);
+        if !look.stacked or this*.bar_series == 0 { this*.bar_series += 1 }
+    }
+    if fig.between() { return }
+    if !look.stacked and this*.bar_begun { this*.bar_at += 1 }
+    this*.bar_begun = true;
+    s_place := this*.sy if look.across else this*.sx;
+    s_length := this*.sx if look.across else this*.sy;
+    slot := math.fabs(s_place&.place(s_place.low + m*.gap) - s_place&.place(s_place.low)) if s_place.kind == .linear else 12.0;
+    series := math.max(this*.bar_series, 1);
+    between := f64.from(series);
+    space: f64 = 2.0 if series > 1 else 0.0;
+    wide := math.min((slot * 0.76 - space * (between - 1.0)) / between, 44.0);
+    if wide < 1.0 { wide = math.max(slot / between, 0.5) }
+    all := wide * between + space * (between - 1.0);
+    c := this.color_of(m, look.color) if fig*.stage == .draw else figure.NO_COLOR;
+    for i: in 0..n {
+        (p:, v:) = (xs.at(i), y.at(i));
+        if v - v != 0.0 or p != p { continue }
+        // (beside names, a number that isn't the place of one has no bar)
+        if places*.names != null and !(p >= 0.0 and p < f64.from(size)) { continue }
+        k := usize.from(p) if places*.names != null else i;
+        base := 0.0;
+        if look.stacked {
+            sum := up[k] if v >= 0.0 else down[k];
+            base = sum*;
+            sum* += v;
+        }
+        if fig*.stage == .measure {
+            lengths*.data mut&.add(base + v);
+            continue;
+        }
+        at := s_place&.place(p) - all * 0.5 + (wide + space) * f64.from(math.min(this*.bar_at, series - 1));
+        // (0 has no place on a logarithmic axis: the bar stands on the axis's end)
+        foot := s_length&.place(base) if s_length.kind == .linear or base > 0.0 else s_length.from;
+        end := s_length&.place(base + v);
+        if end != end or at != at { continue }
+        // (a line of the paper's colour keeps a stack's parts apart; the end stays where the sum is)
+        if base != 0.0 and math.fabs(end - foot) > 3.0 { foot += 1.5 if end > foot else -1.5 }
+        this.bar(at, wide, slot / between, foot, end, look, c, v, m*.name, p);
+    }
+};
+
+// (For the marks.) The sums of the stacked bars so far, one for each place.
+Plot.sums := proc(this: *mut Self, which: *mut ?*mut []f64, n: usize) -> ?*mut []f64 {
+    if which*? => s: and s.len >= n { return s }
+    fig := this*.fig;
+    out := fig.got(fig*.a.alloc(f64, n))? orelse return null;
+    std.mem.set(out, 0.0);
+    if which*? => s: { std.mem.copy(out[0..s.len], s) }
+    which* = out;
+    return out;
+};
+
+// (`slot` is how far it is to the next one)
+Plot.bar := proc(this: *mut Self, at: f64, wide: f64, slot: f64, foot: f64, end: f64, look: BarLook, c: Color, v: f64, name: *str, p: f64) {
+    fig := this*.fig;
+    plane := this*.plane;
+    forward := end > foot;
+    box := this.box(foot, end, at, at + wide) if look.across else this.box(at, at + wide, foot, end);
+    side: scene.Side = .bottom if forward else .top;
+    if look.across { side = .right if forward else .left }
+    fig.keep(fig*.s mut&.add(.{ .box = .{ .at = box, .color = c, .radius = 0.0 if look.stacked else math.min(4.0, f32.from(wide) * 0.3), .round = side } }));
+    // (a number stands at an end that is seen)
+    middle := at + wide * 0.5;
+    (px:, py:) = (end, middle) if look.across else (middle, end);
+    seen := px >= f64.from(plane.x) and px <= f64.from(plane.x + plane.w) and py >= f64.from(plane.y) and py <= f64.from(plane.y + plane.h);
+    size := fig*.theme.text * 0.92;
+    text := fig.got(short(fig*.a, v))? orelse ""& if look.values and seen else ""&;
+    // (nor does it stand in the way of the next bar's)
+    if text.len > 0 and (f64.from(size) if look.across else f64.from(fig.width(text, size))) <= math.max(slot, wide) {
+        t := scene.Text{ .at = [box.x + box.w * 0.5, box.y - 5.0], .text = text, .size = size, .color = fig*.theme.ink, .anchor = .middle };
+        if look.across {
+            t.at = [box.x + box.w + 5.0 if forward else box.x - 5.0, box.y + box.h * 0.5 + size * 0.36];
+            t.anchor = .start if forward else .end;
+        } else if forward {
+            t.at[1] = box.y + box.h + size + 2.0;
+        }
+        fig.keep(fig*.s mut&.add(.{ .text = t }));
+    }
+    if fig*.pointer? => q: and box.has(q) and plane.has(q) {
+        fig.keep(fig*.hovers mut&.append(fig*.a, .{ .name = name, .color = c, .x = p, .y = v, .at = [box.x + box.w * 0.5, box.y] }));
+    }
+};
+
+// ---------------------------------------------------------------- histograms
+
+// How often values come, in steps of a round size. All histograms of a plot
+// count in the same steps, so that they can be compared.
+Plot.histogram := proc(this: *mut Self, values: Column, name: Format = "", look: HistogramLook = .{ }) {
+    fig := this*.fig;
+    m := this.mark(name, look.color, .box)? orelse return;
+    n := this.length([values]&)? orelse return;
+    switch fig*.stage {
+        .measure do {
+            m*.bounds = fig.bounds(values, n, .{ .positive = true });
+            m*.length = n;
+            this*.ay.foot = true;
+            this*.ay.room = true;
+            if !m*.bounds.any() { return }
+            this.choose_bins(m*.bounds, look, this.spread(values, n), n);
+        }
+        .closer do { }
+        .sample do {
+            bins := this*.bins? orelse return;
+            m*.counts = fig.got(fig*.a.alloc(f64, bins.count))? orelse return;
+            fig.count(values, n, bins, m*.counts);
+            if look.share {
+                // (of those that are numbers, and have a place)
+                counted := 0.0;
+                for c: in m*.counts { counted += c* }
+                for c: in m*.counts { c* /= math.max(counted, 1.0) * bins.step }
+            }
+            for c: in m*.counts { this*.ay.data mut&.add(c*) }
+        }
+        .draw do {
+            bins := this*.bins? orelse return;
+            several := this*.histograms > 1;
+            c := this.color_of(m, look.color);
+            // (narrow bars are one shape: beside each other their edges would show)
+            wide := math.fabs(this*.sx&.place(bins.from + bins.step) - this*.sx&.place(bins.from));
+            whole := several or wide < 6.0;
+            edge := List([3]f32){ };
+            for v: in m*.counts, i: usize in 0.. {
+                if v* <= 0.0 {
+                    this.flush(edge mut&, color.fade(c, 0.4 if several else 1.0));
+                    continue;
+                }
+                from := bins.from + bins.step * f64.from(i);
+                (left:, right:) = (this*.sx&.place(from), this*.sx&.place(from + bins.step));
+                // (0 or less, on a logarithmic axis: from its end on)
+                if right != right { continue }
+                if left != left { left = this*.sx.from }
+                (top:, foot:) = (this*.sy&.place(v*), this*.sy&.place(0.0) if this*.sy.kind == .linear else this*.sy.from);
+                gap := 0.0 if whole else 0.5;
+                (a:, b:) = (math.min(left, right) + gap, math.max(left, right) - gap);
+                if b < f64.from(this*.plane.x) - 10.0 or a > f64.from(this*.plane.x + this*.plane.w) + 10.0 { continue }
+                box := this.box(a, b, top, foot);
+                if whole {
+                    fig.keep(edge mut&.append(fig*.a, [box.x, box.y + box.h, box.y]));
+                    fig.keep(edge mut&.append(fig*.a, [box.x + box.w, box.y + box.h, box.y]));
+                } else {
+                    fig.keep(fig*.s mut&.add(.{ .box = .{ .at = box, .color = c } }));
+                }
+                if fig*.pointer? => q: and q[0] >= box.x and q[0] < box.x + box.w and this*.plane.has(q) {
+                    fig.keep(fig*.hovers mut&.append(fig*.a, .{ .name = m*.name, .color = c, .x = from, .y = v*, .at = [box.x + box.w * 0.5, box.y] }));
+                }
+            }
+            this.flush(edge mut&, color.fade(c, 0.4 if several else 1.0));
+            if several { this.steps_over(m, bins, c) }
+        }
+    }
+};
+
+// The outline of a histogram that shares its place with others.
+Plot.steps_over := proc(this: *mut Self, m: *Note, bins: figure.Bins, c: Color) {
+    pen := Pen.new(this*.fig*.s mut&, this*.plane, 4.0);
+    foot := this*.sy.from;
+    before := foot;
+    for i: in 0..bins.count + 1 {
+        px := this*.sx&.place(bins.from + bins.step * f64.from(i));
+        v := m*.counts[i]* if i < bins.count else 0.0;
+        py := this*.sy&.place(v) if v > 0.0 else foot;
+        pen mut&.to(px, before);
+        pen mut&.to(px, py);
+        before = py;
+    }
+    this.ink(pen mut&, c, 1.5, false);
+};
+
+// The distance from the lowest quarter to the highest, from a few thousand of the values.
+Plot.spread := proc(this: *mut Self, values: Column, n: usize) -> f64 {
+    fig := this*.fig;
+    k := math.min(n, 4096);
+    some := fig.got(fig*.a.alloc(f64, k))? orelse return 0.0;
+    count: usize = 0;
+    for i: in 0..k {
+        v := values.at(i * (n / k));
+        if v - v != 0.0 { continue }
+        some[count]* = v;
+        count += 1;
+    }
+    if count < 2 { return 0.0 }
+    std.sort.sort(some[0..count]);
+    return some[count * 3 / 4]* - some[count / 4]*;
+};
+
+// Steps by Freedman and Diaconis's rule (1981), rounded to 1, 2 or 5.
+Plot.choose_bins := proc(this: *mut Self, b: Bounds, look: HistogramLook, spread: f64, n: usize) {
+    (low:, high:) = scale.roomy(b.low, b.high, false) if b.low < b.high else (b.low, b.high);
+    size := high - low;
+    step := 2.0 * spread / math.cbrt(f64.from(n));
+    if !(step > 0.0) { step = size / math.max(1.0, math.ceil(math.log2(f64.from(n)) + 1.0)) }
+    if look.bins > 0 { step = size / f64.from(look.bins) }
+    step = scale.step_for(math.max(step, size / 200.0) * 0.8) if size > 0.0 else 1.0;
+    if look.step? => s: and s > 0.0 and size / s < 100000.0 { step = s }
+    this*.histograms += 1;
+    if this*.bins? => old: {
+        // the finer steps, over both ranges
+        step = math.min(step, old.step);
+        low = math.min(low, old.from);
+        high = math.max(high, old.from + old.step * f64.from(old.count) - old.step * 0.5);
+    }
+    from := math.floor(low / step + 1.0e-9) * step;
+    // (a value on the last edge counts in a step of its own)
+    count := usize.from(math.clamp(math.floor((high - from) / step + 1.0e-9) + 1.0, 1.0, 100000.0));
+    this*.bins = .{ .from = from, .step = step, .count = count };
+    this*.ax.data mut&.add(from);
+    this*.ax.data mut&.add(from + step * f64.from(count));
+};
+
+CountJob := struct { c: Column, bins: figure.Bins, out: *mut []f64, part: usize };
+
+Figure.count := proc(this: *mut Self, values: Column, n: usize, bins: figure.Bins, out: *mut []f64) {
+    std.mem.set(out, 0.0);
+    pool := pens.threads_for(n, this*.pool);
+    if pool? => p: {
+        parts := math.clamp(n / 100000, 1, 16);
+        part := (n + parts - 1) / parts;
+        all := this.got(this*.a.alloc(f64, bins.count * parts))? orelse return;
+        std.mem.set(all, 0.0);
+        job := CountJob{ .c = values, .bins = bins, .out = all, .part = part };
+        _ = p.each(n, part, count_some, job&);
+        for v: in all, i: usize in 0.. { out[i % bins.count]* += v* }
+        return;
+    }
+    job := CountJob{ .c = values, .bins = bins, .out = out, .part = math.max(n, 1) };
+    count_some(0, n, job&);
+};
+
+count_some := proc(from: usize, to: usize, j: *CountJob) {
+    bins := j*.bins;
+    out := j*.out[from / j*.part * bins.count..][0..bins.count];
+    buffer: [column.BLOCK]f64 = undefined;
+    at := from;
+    while at < to {
+        k := math.min(column.BLOCK, to - at);
+        j*.c.read(at, buffer mut&[0..k]);
+        for v: in buffer[0..k]& {
+            t := (v* - bins.from) / bins.step + 1.0e-9;
+            if t >= 0.0 and t < f64.from(bins.count) { out[usize.from(t)]* += 1.0 }
+        }
+        at += k;
+    }
+};
+
+// ---------------------------------------------------------------- errors
+
+// Points with how far off each may be: the bar goes `error` up and down.
+Plot.errors := proc(this: *mut Self, x: Column, y: Column, error: Column, name: Format = "", look: PointLook = .{ }) {
+    fig := this*.fig;
+    m := this.mark(name, look.color, .{ .dot = look.shape })? orelse return;
+    xs := this.places(this*.ax mut&, x)? orelse return;
+    n := this.length([xs, y, error]&)? orelse return;
+    if fig.between() { return }
+    if fig*.stage == .measure {
+        this*.ax.data mut&.join(fig.bounds(xs, n, .{ .positive = true }));
+        this*.ax.room = true;
+        this*.ay.room = true;
+        for i: in 0..n {
+            (v:, e:) = (y.at(i), math.fabs(error.at(i)));
+            this*.ay.data mut&.add(v);
+            this*.ay.data mut&.add(v + e);
+            this*.ay.data mut&.add(v - e);
+        }
+        return;
+    }
+    c := this.color_of(m, look.color);
+    pen := Pen.new(fig*.s mut&, this*.plane, 8.0);
+    for i: in 0..n {
+        (v:, e:) = (y.at(i), math.fabs(error.at(i)));
+        (low:, high:) = (this.at(xs.at(i), v - e), this.at(xs.at(i), v + e));
+        // (below 0 on a logarithmic axis: down to its end)
+        if low[1] != low[1] { low = [high[0], this*.sy.from] }
+        pen mut&.lift();
+        pen mut&.to(low[0], low[1]);
+        pen mut&.to(high[0], high[1]);
+        for end: in [low, high]& {
+            pen mut&.lift();
+            pen mut&.to(end*[0] - 3.0, end*[1]);
+            pen mut&.to(end*[0] + 3.0, end*[1]);
+        }
+    }
+    this.ink(pen mut&, c, 1.5, false);
+    first := fig*.s.points.elems.len;
+    for i: in 0..n {
+        p := this.at(xs.at(i), y.at(i));
+        if p[0] != p[0] or p[1] != p[1] or math.fabs(p[0]) > 1.0e6 or math.fabs(p[1]) > 1.0e6 { continue }
+        fig.keep(fig*.s mut&.point(f32.from(p[0]), f32.from(p[1])));
+        if fig*.pointer? => q: and math.hypot(p[0] - f64.from(q[0]), p[1] - f64.from(q[1])) < 12.0 { this.hover(m*.name, c, xs.at(i), y.at(i)) }
+    }
+    this.draw_dots(first, fig*.s.points.elems.len - first, c, look.size? orelse fig*.theme.marker, look.shape, 1.5);
+};
+
+// ---------------------------------------------------------------- heatmaps
+
+// The range of a plot's colours: every mark that uses them shares it.
+Plot.heat_of := proc(this: *mut Self, b: Bounds, map: color.Map, from: ?f64, to: ?f64, label: *str) {
+    (low:, high:) = (b.low, b.high) if b.any() else (0.0, 1.0);
+    if this*.heat? => h: {
+        low = math.min(low, h.low);
+        high = math.max(high, h.high);
+    }
+    // the middle of a diverging map is 0, unless its ends are given
+    if map == .diverging {
+        most := math.max(math.fabs(low), math.fabs(high));
+        (low, high) = (-most, most);
+    }
+    low = from? orelse low;
+    high = to? orelse high;
+    if !(high > low) { high = low + 1.0 }
+    this*.heat = .{ .map = map, .low = low, .high = high, .label = label };
+};
+
+// (For the marks.) The colour of a number on the plot's scale of colours.
+Plot.heat_color := proc(this: *Self, v: f64) -> Color {
+    h := this*.heat? orelse return figure.NO_COLOR;
+    return this*.fig*.theme&.at(h.map, (v - h.low) / (h.high - h.low));
+};
+
+HeatJob := struct {
+    plot: *Plot,
+    values: Column,
+    columns: usize,                  // in a row of the table
+    across: Cells,                   // those that are seen
+    up: Cells,
+    width: usize,
+    height: usize,
+    pixels: *mut []Color,
+};
+
+// The cells of a table that an axis shows, and where they begin and end in the picture.
+Cells := struct { first: usize, count: usize, from: f64, to: f64 };
+
+cells_seen := proc(s: *scale.Scale, span: Span, count: usize) -> ?Cells {
+    cell := (span.to - span.from) / f64.from(count);
+    (a:, b:) = ((s*.low - span.from) / cell, (s*.high - span.from) / cell);
+    (low:, high:) = (math.min(a, b), math.max(a, b));
+    if !(high > 0.0 and low < f64.from(count)) { return null }
+    first := usize.from(math.floor(math.max(low, 0.0)));
+    last := usize.from(math.ceil(math.min(high, f64.from(count))));
+    if last <= first { return null }
+    out := Cells{ .first = first, .count = last - first, .from = s.place(span.from + cell * f64.from(first)), .to = s.place(span.from + cell * f64.from(last)) };
+    // (0 has no place on a logarithmic axis)
+    if out.to - out.from - (out.to - out.from) != 0.0 { return null }
+    return out;
+};
+
+// Colours for a table of numbers, given row by row, `columns` in each. The
+// name is what they count, and stands at the scale of the colours. A table
+// with more columns or rows than there are pixels is averaged, not sampled.
+Plot.heatmap := proc(this: *mut Self, values: Column, columns: usize, name: Format = "", look: HeatLook = .{ }) {
+    fig := this*.fig;
+    n := this.length([values]&)? orelse return;
+    if n == 0 { return }
+    if columns == 0 or n % columns != 0 {
+        fig.fail(.bad_shape);
+        return;
+    }
+    rows := n / columns;
+    across := look.x? orelse Span{ .from = 0.0, .to = f64.from(columns) };
+    up := look.y? orelse Span{ .from = 0.0, .to = f64.from(rows) };
+    switch fig*.stage {
+        .measure do {
+            for v: in [across.from, across.to]& { this*.ax.data mut&.add(v*) }
+            for v: in [up.from, up.to]& { this*.ay.data mut&.add(v*) }
+            this.heat_of(fig.bounds(values, n), look.map, look.from, look.to, fig.text(name));
+        }
+        .closer, .sample do { }
+        .draw do {
+            seen_x := cells_seen(this*.sx&, across, columns)? orelse return;
+            seen_y := cells_seen(this*.sy&, up, rows)? orelse return;
+            most := proc(size: f64, count: usize) -> usize { return math.min(count, math.max(1, usize.from(math.ceil(math.min(math.fabs(size) * fig*.resolution, 4096.0))))) };
+            (w:, h:) = (most(seen_x.to - seen_x.from, seen_x.count), most(seen_y.to - seen_y.from, seen_y.count));
+            pixels := fig.got(fig*.a.alloc(Color, w * h))? orelse return;
+            job := HeatJob{ .plot = this, .values = values, .columns = columns, .across = seen_x, .up = seen_y, .width = w, .height = h, .pixels = pixels };
+            if pens.threads_for(seen_x.count * seen_y.count, fig*.pool)? => p: {
+                _ = p.each(h, math.max(1, h / 64), heat_rows, job&);
+            } else {
+                heat_rows(0, h, job&);
+            }
+            // (the first row is the lowest: the picture is upside down unless the axis is)
+            if seen_y.from > seen_y.to {
+                for r: in 0..h / 2 {
+                    for k: in 0..w { std.mem.swap(pixels[r * w + k], pixels[(h - 1 - r) * w + k]) }
+                }
+            }
+            if seen_x.from > seen_x.to {
+                for r: in 0..h { pixels[r * w..][0..w].reverse() }
+            }
+            box := scene.Rect{ .x = f32.from(math.min(seen_x.from, seen_x.to)), .y = f32.from(math.min(seen_y.from, seen_y.to)), .w = f32.from(math.fabs(seen_x.to - seen_x.from)), .h = f32.from(math.fabs(seen_y.to - seen_y.from)) };
+            fig.keep(fig*.s mut&.add(.{ .picture = .{ .at = box, .width = w, .height = h, .pixels = pixels, .smooth = false } }));
+            if fig*.pointer? => q: and box.has(q) and this*.plane.has(q) {
+                (vx:, vy:) = (this*.sx&.value(f64.from(q[0])), this*.sy&.value(f64.from(q[1])));
+                (c:, r:) = ((vx - across.from) / (across.to - across.from) * f64.from(columns), (vy - up.from) / (up.to - up.from) * f64.from(rows));
+                if c >= 0.0 and r >= 0.0 and c < f64.from(columns) and r < f64.from(rows) {
+                    v := values.at(usize.from(r) * columns + usize.from(c));
+                    fig.keep(fig*.hovers mut&.append(fig*.a, .{ .name = this*.heat?.label, .color = this.heat_color(v), .x = vx, .y = v, .at = q }));
+                }
+            }
+        }
+    }
+};
+
+heat_rows := proc(from: usize, to: usize, j: *HeatJob) {
+    // the cells of a pixel: one, or several in a table with more of them
+    of := proc(cells: Cells, i: usize, n: usize) -> (usize, usize) {
+        first := i * cells.count / n;
+        return (cells.first + first, cells.first + math.max((i + 1) * cells.count / n, first + 1));
+    };
+    for r: in from..to {
+        (r0:, r1:) = of(j*.up, r, j*.height);
+        for k: in 0..j*.width {
+            (c0:, c1:) = of(j*.across, k, j*.width);
+            (sum:, count:) = (f64.from(0.0), f64.from(0.0));
+            for y: in r0..r1 {
+                for x: in c0..c1 {
+                    v := j*.values.at(y * j*.columns + x);
+                    if v == v {
+                        sum += v;
+                        count += 1.0;
+                    }
+                }
+            }
+            j*.pixels[r * j*.width + k]* = j*.plot.heat_color(sum / count) if count > 0.0 else figure.NO_COLOR;
+        }
+    }
+};
+
+// ---------------------------------------------------------------- pointing out
+
+// A line all the way across, at a limit or a target, with its name.
+Plot.horizontal := proc(this: *mut Self, y: f64, text: Format = "") {
+    fig := this*.fig;
+    if fig*.why != null or fig.between() { return }
+    if fig*.stage == .measure {
+        this*.ay.data mut&.add(y);
+        this*.ay.room = true;
+        return;
+    }
+    at := this*.sy&.place(y);
+    plane := this*.plane;
+    if !(at >= f64.from(plane.y) and at <= f64.from(plane.y + plane.h)) { return }
+    v := f32.from(at);
+    this.thread([plane.x, v], [plane.x + plane.w, v]);
+    (above:, below:) = (v - 5.0, v + fig*.theme.text + 2.0);
+    this.words(text, [[plane.x + plane.w - 4.0, above], [plane.x + plane.w - 4.0, below], [plane.x + 4.0, above], [plane.x + 4.0, below]]);
+};
+
+// The same from bottom to top.
+Plot.vertical := proc(this: *mut Self, x: f64, text: Format = "") {
+    fig := this*.fig;
+    if fig*.why != null or fig.between() { return }
+    if fig*.stage == .measure {
+        this*.ax.data mut&.add(x);
+        return;
+    }
+    at := this*.sx&.place(x);
+    plane := this*.plane;
+    if !(at >= f64.from(plane.x) and at <= f64.from(plane.x + plane.w)) { return }
+    v := f32.from(at);
+    this.thread([v, plane.y], [v, plane.y + plane.h]);
+    (top:, foot:) = (plane.y + fig*.theme.text, plane.y + plane.h - 6.0);
+    this.words(text, [[v + 5.0, top], [v - 5.0, top], [v + 5.0, foot], [v - 5.0, foot]]);
+};
+
+// (For the marks.) A thin dashed line from one place of the picture to
+// another.
+Plot.thread := proc(this: *mut Self, a: [2]f32, b: [2]f32) {
+    fig := this*.fig;
+    first := fig*.s.points.elems.len;
+    fig.keep(fig*.s mut&.point(a[0], a[1]));
+    fig.keep(fig*.s mut&.point(b[0], b[1]));
+    fig.keep(fig*.s mut&.add(.{ .lines = .{ .first = first, .count = 2, .color = fig*.theme.muted, .width = 1.25, .dash = 4.0 } }));
+};
+
+// A text for one of four places: the first and third are where it begins, or
+// ends, whichever keeps it in the plot. It is put down when all marks are
+// drawn, where it covers the least of them.
+Plot.words := proc(this: *mut Self, text: Format, places: [4][2]f32) {
+    fig := this*.fig;
+    t := fig.text(text);
+    if t.len > 0 { fig.keep(this*.labels mut&.append(fig*.a, .{ .text = t, .places = places })) }
+};
+
+// (For the marks.) Writes the texts that wait for a place.
+Plot.draw_words := proc(this: *mut Self) {
+    fig := this*.fig;
+    size := fig*.theme.text;
+    (plane:, cell:) = (this*.plane, this*.cell);
+    for l: in this*.labels.elems {
+        text := fig.shortened(l*.text, cell.w);
+        w := fig.width(text, size);
+        best: ?(f32, scene.Rect) = null;
+        middle := (l*.places[0][0] + l*.places[1][0]) * 0.5;
+        for p: in l*.places&, i: usize in 0.. {
+            // (which side of its line or dot it is on says where it begins)
+            apart := math.fabs(l*.places[0][0] - l*.places[1][0]) > 1.0;
+            ends := p*[0] < middle if apart else i < 2;
+            box := scene.Rect{ .x = p*[0] - w if ends else p*[0], .y = p*[1] - size * 0.8, .w = w, .h = size * 1.05 };
+            out := box.x < plane.x or box.x + w > plane.x + plane.w or box.y < plane.y or box.y + box.h > plane.y + plane.h;
+            cost := fig*.s&.covered(box) + (1000.0 if out else 0.0) + f32.from(i) * 0.01;
+            if best == null or cost < best?.0 { best = (cost, box) }
+        }
+        (_, box:) = best? orelse continue;
+        // (a long one in a narrow plot has no place there: it stays in the picture)
+        x := math.max(math.min(box.x, cell.x + cell.w - w), cell.x);
+        fig.keep(fig*.s mut&.add(.{ .text = .{ .at = [x, box.y + size * 0.8], .text = text, .size = size, .color = fig*.theme.muted } }));
+    }
+};
+
+// A text at a place of the plot, with a dot there.
+Plot.note := proc(this: *mut Self, x: f64, y: f64, text: Format, look: NoteLook = .{ }) {
+    fig := this*.fig;
+    if fig*.why != null or fig.between() { return }
+    if fig*.stage == .measure {
+        this*.ax.data mut&.add(x);
+        this*.ay.data mut&.add(y);
+        this*.ay.room = true;
+        return;
+    }
+    p := this.at(x, y);
+    q: [2]f32 = [f32.from(math.clamp(p[0], -1.0e6, 1.0e6)), f32.from(math.clamp(p[1], -1.0e6, 1.0e6))];
+    if p[0] != p[0] or p[1] != p[1] or !this*.plane.has(q) { return }
+    if look.dot {
+        first := fig*.s.points.elems.len;
+        fig.keep(fig*.s mut&.point(q[0], q[1]));
+        this.draw_dots(first, 1, look.color? orelse fig*.theme.ink, 3.5, .circle, 1.5);
+    }
+    size := fig*.theme.text;
+    this.words(text, [[q[0] + 8.0, q[1] - 6.0], [q[0] - 8.0, q[1] - 6.0], [q[0] + 8.0, q[1] + size + 3.0], [q[0] - 8.0, q[1] + size + 3.0]]);
+};

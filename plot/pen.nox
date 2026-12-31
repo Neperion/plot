@@ -1,0 +1,213 @@
+// Lines through any number of points, cut to what can be seen.
+//
+// A line of a million points on a plot 700 points wide has some 1400 of them
+// in each column of pixels, which are then a stroke from the lowest to the
+// highest. So for a sorted column only four numbers of each pixel column are
+// kept, the first, the lowest, the highest and the last (M4: Jugel and
+// others, 2014): the picture is the same to the pixel, and no peak is lost.
+// Where the pixel columns begin is looked up, not read, and the lowest and
+// highest are found four at a time, on every core for large data.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+column := import("column.nox");
+scale := import("scale.nox");
+scene := import("scene.nox");
+Column := column.Column;
+Scale := scale.Scale;
+Scene := scene.Scene;
+Rect := scene.Rect;
+Pool := std.jobs.Pool;
+
+export {
+    Pen,
+    Cell,
+    Run,
+    cells,
+    place,
+    seen,
+    threads_for,
+}
+
+// Puts a line into a scene, in points of the picture: what lies far outside
+// `box` is cut off exactly where the line leaves it, however far it goes.
+Pen := struct {
+    s: *mut Scene,
+    box: Rect,
+    first: usize,                    // of the scene's points
+    last: ?[2]f64 = null,
+    failed: bool = false,
+};
+
+Pen.new := proc(s: *mut Scene, box: Rect, reach: f32) -> Self {
+    return .{
+        .s = s,
+        .box = .{ .x = box.x - reach, .y = box.y - reach, .w = box.w + reach * 2.0, .h = box.h + reach * 2.0 },
+        .first = s*.points.elems.len,
+    };
+};
+
+Pen.count := proc(this: *Self) -> usize { return this*.s*.points.elems.len - this*.first };
+
+Pen.put := proc(this: *mut Self, x: f64, y: f64) {
+    if this*.s.point(f32.from(x), f32.from(y)) == .err { this*.failed = true }
+};
+
+// The line stops here; what follows begins anew.
+Pen.lift := proc(this: *mut Self) {
+    if this*.last != null and this.count() > 0 { this.put(f64.nan, f64.nan) }
+    this*.last = null;
+};
+
+// On to this place.
+Pen.to := proc(this: *mut Self, x: f64, y: f64) {
+    if x != x or y != y {
+        this.lift();
+        return;
+    }
+    // (what is further away than can be reckoned with is very far away)
+    p := [math.clamp(x, -1.0e12, 1.0e12), math.clamp(y, -1.0e12, 1.0e12)];
+    if this*.last? => before: {
+        if this.cut(before, p)? => piece: {
+            (a:, b:) = piece;
+            // (it came in from outside: the line begins at the edge)
+            if a[0] != before[0] or a[1] != before[1] {
+                if this.count() > 0 { this.put(f64.nan, f64.nan) }
+                this.put(a[0], a[1]);
+            }
+            this.put(b[0], b[1]);
+        } else {
+            // the next piece may come in: it needs a start of its own
+        }
+    } else if this.inside(p) {
+        this.put(x, y);
+    }
+    this*.last = p;
+};
+
+Pen.inside := proc(this: *Self, p: [2]f64) -> bool {
+    b := this*.box;
+    return p[0] >= f64.from(b.x) and p[0] <= f64.from(b.x + b.w) and p[1] >= f64.from(b.y) and p[1] <= f64.from(b.y + b.h);
+};
+
+// The part of a straight line within the box (Liang and Barsky, 1984).
+Pen.cut := proc(this: *Self, a: [2]f64, b: [2]f64) -> ?([2]f64, [2]f64) {
+    box := this*.box;
+    if this.inside(a) and this.inside(b) { return (a, b) }
+    (dx:, dy:) = (b[0] - a[0], b[1] - a[1]);
+    (from:, to:) = (f64.from(0.0), f64.from(1.0));
+    sides := [
+        [-dx, a[0] - f64.from(box.x)],
+        [dx, f64.from(box.x + box.w) - a[0]],
+        [-dy, a[1] - f64.from(box.y)],
+        [dy, f64.from(box.y + box.h) - a[1]],
+    ];
+    for s: in sides& {
+        (p:, q:) = (s*[0], s*[1]);
+        if p == 0.0 {
+            if q < 0.0 { return null }
+            continue;
+        }
+        t := q / p;
+        if p < 0.0 { from = math.max(from, t) } else { to = math.min(to, t) }
+    }
+    if !(from < to) { return null }
+    start := a if from == 0.0 else [a[0] + dx * from, a[1] + dy * from];
+    end := b if to == 1.0 else [a[0] + dx * to, a[1] + dy * to];
+    return (start, end);
+};
+
+// The numbers of a sorted column (or an even one) from the last before `low`
+// to the first after `high`: what a line in that range needs.
+Run := struct { from: usize, to: usize };
+
+seen := proc(x: Column, n: usize, low: f64, high: f64) -> Run {
+    first := place(x, n, low);
+    last := place(x, n, high);
+    while last < n and x.at(last) <= high { last += 1 }
+    return .{ .from = first - math.min(first, 1), .to = math.min(n, last + 1) };
+};
+
+// How many of a sorted column are below `v`.
+place := proc(x: Column, n: usize, v: f64) -> usize {
+    (low:, high:) = (usize.from(0), n);
+    while low < high {
+        middle := low + (high - low) / 2;
+        if x.at(middle) < v { low = middle + 1 } else { high = middle }
+    }
+    return low;
+};
+
+// Four numbers of a column of pixels (`any` false: it has none).
+Cell := struct { first: f64 = 0.0, low: f64 = f64.inf, high: f64 = -f64.inf, last: f64 = 0.0, any: bool = false, gap: bool = false };
+
+Job := struct { x: Column, y: Column, run: Run, scale: Scale, step: f64, out: *mut []Cell };
+
+// The cells of the pixel columns along `sx`, each `step` wide.
+cells := proc(a: Allocator, x: Column, y: Column, run: Run, sx: *Scale, step: f64, pool: ?*mut Pool) -> Result(AllocError, *mut []Cell) {
+    n := usize.from(math.ceil(math.fabs(sx*.to - sx*.from) / step));
+    out := try a.alloc(Cell, n);
+    job := Job{ .x = x, .y = y, .run = run, .scale = sx*, .step = step, .out = out };
+    if pool? => p: {
+        try p.each(n, math.max(1, n / 64), fill_cells, job&);
+    } else {
+        fill_cells(0, n, job&);
+    }
+    return .{ .ok = out };
+};
+
+fill_cells := proc(from: usize, to: usize, job: *Job) {
+    j := job*;
+    s := j.scale;
+    way := 1.0 if s.to > s.from else -1.0;
+    edge := proc(i: usize) -> f64 { return s&.value(s.from + way * j.step * f64.from(i)) };
+    at := j.run.from + place_in(j.x, j.run, edge(from));
+    for i: in from..to {
+        // where the next pixel begins: near, so it is looked for with growing steps
+        high := edge(i + 1);
+        end := next_place(j.x, at, j.run.to, high);
+        j.out[i]* = cell_of(j.y, at, end);
+        at = end;
+    }
+};
+
+place_in := proc(x: Column, run: Run, v: f64) -> usize {
+    (low:, high:) = (run.from, run.to);
+    while low < high {
+        middle := low + (high - low) / 2;
+        if x.at(middle) < v { low = middle + 1 } else { high = middle }
+    }
+    return low - run.from;
+};
+
+next_place := proc(x: Column, from: usize, to: usize, v: f64) -> usize {
+    step: usize = 1;
+    low := from;                     // (all before `low` are below `v`)
+    high := from;
+    while high < to and x.at(high) < v {
+        low = high + 1;
+        high += step;
+        step *= 2;
+    }
+    high = math.min(high, to);
+    while low < high {
+        middle := low + (high - low) / 2;
+        if x.at(middle) < v { low = middle + 1 } else { high = middle }
+    }
+    return low;
+};
+
+cell_of := proc(y: Column, from: usize, to: usize) -> Cell {
+    if from >= to { return .{ } }
+    b := y.bounds(from, to);
+    if !b.any() { return .{ .gap = true } }
+    first := y.at(from);
+    last := y.at(to - 1);
+    // (a gap narrower than a pixel can't be seen)
+    if first - first != 0.0 { first = b.low }
+    if last - last != 0.0 { last = b.high }
+    return .{ .first = first, .low = b.low, .high = b.high, .last = last, .any = true };
+};
+
+// Threads cost more than they bring for small data.
+threads_for := proc(n: usize, pool: ?*mut Pool) -> ?*mut Pool { return pool if n >= 200000 else null };
