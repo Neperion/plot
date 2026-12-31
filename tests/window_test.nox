@@ -1,0 +1,226 @@
+// A plot in a window, used as a person would: the wheel, dragging, names
+// clicked, keys; and a sheet of formulas that is typed in.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+testing := std.testing;
+ui := import("ui");
+media := import("media");
+plot := import("../plot.nox");
+plot_ui := import("../plot_ui.nox");
+
+App := struct {
+    view: plot_ui.View = .{ },
+    seen: ?[2]f64 = null,
+    at: [2]f64 = [2.0, 3.0],
+    handle: bool = false,
+    bad: bool = false,
+    error: bool = false,
+    drawn: usize = 0,
+};
+
+X := [0.0, 1.0, 2.0, 3.0, 4.0];
+Y := [0.0, 3.0, 1.0, 4.0, 2.0];
+
+describe := proc(ctx: usize, u: *mut ui.Ui) {
+    app := (*mut App).from(ctx);
+    s := plot_ui.view(u, "chart"&, app*.view mut&, .{ .width = .grow, .height = .grow }, proc(p:) {
+        app*.drawn += 1;
+        p.line(X&, Y&, "one");
+        p.line(X&, X&, "two");
+        if app*.handle { p.handle(app*.at mut&, "handle") }
+        if app*.bad { p.line(X&, Y[0..3]&) }
+    });
+    app*.seen = s.at;
+    app*.error = s.error != null;
+};
+
+// A window of 600 x 400 with one plot, and `work` in it.
+in_window := proc(app: *mut App, work: proc(d: *mut ui.Driver, app: *mut App) -> Result(std.Error)) -> Result(std.Error) {
+    a := testing.allocator;
+    app*.view.allocator = a;
+    defer app*.view mut&.drop();
+    u := ui.Ui.new(std.heap.allocator, ui.Theme.light());
+    defer u mut&.drop();
+    d := ui.Driver.new(u mut&, [600, 400], usize.from(app), describe&);
+    d mut&.idle();
+    d mut&.idle();
+    return work(d mut&, app);
+};
+
+width := proc(s: ?plot.Span) -> f64 { return s?.to - s?.from };
+
+near := proc(found: f64, expected: f64) -> Result(std.Error) { return testing.expect_near(expected, found, 1.0e-3) };
+
+wheel := proc(d: *mut ui.Driver, lines: f32) {
+    d.frame([media.Event{ .wheel = .{ .dx = 0.0, .dy = lines } }]&);
+    d.settle();
+};
+
+test_wheel_and_double_click := proc() -> Result(std.Error) {
+    start := App{ };
+    return in_window(start mut&, proc(d:, app:) -> {
+        v := app*.view mut&;
+        try testing.expect(v*.x == null and v*.last != null);
+        p := v*.last?.plane;
+        before := v*.last?.x;
+        at: [2]f32 = [p.x + p.w * 0.25, p.y + p.h * 0.5];
+        d.move_to(at);
+        under := app*.seen?;
+        wheel(d, -1.0);
+        near_ones := width(v*.x);
+        try testing.expect(near_ones != width(before));
+        // what is under the pointer stays there
+        d.move_to(at);
+        try near(app*.seen?[0], under[0]);
+        try near(app*.seen?[1], under[1]);
+        // the other way is back
+        wheel(d, 1.0);
+        try near(width(v*.x), width(before));
+        // over an axis: that axis alone
+        y := v*.y;
+        d.move_to([p.x + p.w * 0.5, p.y + p.h + 12.0]);
+        wheel(d, -2.0);
+        try near(width(v*.y), width(y));
+        try testing.expect(math.fabs(width(v*.x) - width(before)) > 0.1);
+        // and back to where it began
+        d.click_at(at, .left, 1);
+        d.click_at(at, .left, 2);
+        try testing.expect(v*.x == null and v*.y == null);
+        return .ok;
+    });
+};
+
+test_drag := proc() -> Result(std.Error) {
+    start := App{ };
+    return in_window(start mut&, proc(d:, app:) -> {
+        v := app*.view mut&;
+        p := v*.last?.plane;
+        x := v*.last?.x;
+        d.drag_points([p.x + 100.0, p.y + 100.0], [p.x + 100.0 + p.w * 0.25, p.y + 100.0]);
+        // a quarter of the plot to the right
+        try near(v*.x?.from, x.from - width(x) * 0.25);
+        try near(width(v*.x), width(x));
+        return .ok;
+    });
+};
+
+test_drag_when_still := proc() -> Result(std.Error) {
+    start := App{ .view = .{ .still = true } };
+    return in_window(start mut&, proc(d:, app:) -> {
+        p := app*.view.last?.plane;
+        d.drag_points([p.x + 100.0, p.y + 100.0], [p.x + 200.0, p.y + 100.0]);
+        wheel(d, -3.0);
+        d.press_key(.left);
+        try testing.expect(app*.view.x == null);
+        // (its values are still read off)
+        try testing.expect(app*.seen != null);
+        return .ok;
+    });
+};
+
+test_names_hide := proc() -> Result(std.Error) {
+    start := App{ };
+    return in_window(start mut&, proc(d:, app:) -> {
+        v := app*.view mut&;
+        try testing.expect_equal(2, v*.last?.spots.len);
+        s := v*.last?.spots[0]*.at;
+        middle: [2]f32 = [s.x + s.w * 0.5, s.y + s.h * 0.5];
+        d.click_at(middle);
+        try testing.expect_equal(1, v*.hidden.elems.len);
+        try testing.expect_equal_strings("one"&, v*.hidden.elems[0]*);
+        d.click_at(middle);
+        try testing.expect_equal(0, v*.hidden.elems.len);
+        return .ok;
+    });
+};
+
+test_keys := proc() -> Result(std.Error) {
+    start := App{ };
+    return in_window(start mut&, proc(d:, app:) -> {
+        v := app*.view mut&;
+        p := v*.last?.plane;
+        x := v*.last?.x;
+        d.click_at([p.x + p.w * 0.5, p.y + 40.0]);
+        d.press_key(.right);
+        try near(v*.x?.from, x.from + width(x) * 0.1);
+        d.type_text("+"&);
+        try testing.expect(width(v*.x) < width(x));
+        d.type_text("0"&);
+        try testing.expect(v*.x == null);
+        return .ok;
+    });
+};
+
+test_handle := proc() -> Result(std.Error) {
+    start := App{ .handle = true };
+    return in_window(start mut&, proc(d:, app:) -> {
+        l := app*.view.last?;
+        from: [2]f32 = [f32.from(l.sx&.place(2.0)), f32.from(l.sy&.place(3.0))];
+        to: [2]f32 = [f32.from(l.sx&.place(1.0)), f32.from(l.sy&.place(2.0))];
+        d.move_to(from);
+        d.idle();
+        d.drag_points(from, to);
+        try testing.expect(math.fabs(app*.at[0] - 1.0) < 0.02 and math.fabs(app*.at[1] - 2.0) < 0.02);
+        // (the plot itself hasn't moved)
+        try testing.expect(app*.view.x == null);
+        return .ok;
+    });
+};
+
+test_errors_are_shown := proc() -> Result(std.Error) {
+    start := App{ .bad = true };
+    return in_window(start mut&, proc(d:, app:) -> {
+        try testing.expect(app*.error);
+        app*.bad = false;
+        d.idle();
+        try testing.expect(!app*.error);
+        return .ok;
+    });
+};
+
+test_sheet := proc() -> Result(std.Error) {
+    a := testing.allocator;
+    s := plot.Sheet.new(a);
+    defer s mut&.drop();
+    for line: in ["y = f(x) + c"&, "a = 2"&, "f(x) = a x²"&, "f(3)"&, "y = ("&, ""&]& { try s mut&.add(line*) }
+    try s mut&.read();
+    rows := s.rows.elems;
+    try testing.expect(rows[0]*.problem == null and rows[0]*.slot != null);
+    try testing.expect_equal(2.0, s&.number("a"&)?*.value);
+    try testing.expect_equal(1.0, s&.number("c"&)?*.value);
+    try testing.expect_equal(18.0, rows[3]*.value?);
+    try testing.expect(rows[4]*.problem != null);
+    // a slider writes its line
+    s&.number("a"&)?*.value = 3.0;
+    try s mut&.read();
+    try testing.expect_equal_strings("a = 3"&, s.rows.elems[1]*.text.text);
+    try testing.expect_equal(27.0, s.rows.elems[3]*.value?);
+    // and a line that is typed sets the slider
+    s.rows.elems[1]*.text mut&.clear();
+    try s.rows.elems[1]*.text mut&.append(a, "a = -50"&);
+    try s mut&.read();
+    n := s&.number("a"&)?;
+    try testing.expect(n*.value == -50.0 and n*.low <= -50.0);
+    s mut&.remove(2);
+    try s mut&.read();
+    try testing.expect(s.rows.elems[0]*.problem != null or s&.number("f"&) != null);
+    return .ok;
+};
+
+test_sheet_without_memory := proc() -> Result(std.Error) {
+    return testing.run_out_of_memory(proc(a:) -> {
+        s := plot.Sheet.new(a);
+        defer s mut&.drop();
+        for line: in ["y = f(x) + c"&, "a = 2"&, "f(x) = a x²"&, "f(3)"&]& { try s mut&.add(line*) }
+        try s mut&.read();
+        // (what couldn't be read says so, and is read again later)
+        for r: in s.rows.elems {
+            if r*.problem? => why: {
+                try testing.expect_equal_strings("out of memory"&, why.why);
+                return .{ .err = .{ .alloc = .out_of_memory } };
+            }
+        }
+        return .ok;
+    });
+};

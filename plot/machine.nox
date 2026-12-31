@@ -1,0 +1,473 @@
+// Works out a formula: at one place, at 64 at once, or over a whole range at
+// once. The last gives bounds that no value of the formula lies outside, and
+// whether it has a jump or a pole there. So a picture needs no guesses: a
+// part of the plane that a curve can't reach is skipped in one step, and two
+// points are joined when the formula says there is no jump between them.
+// (Interval arithmetic: Moore, 1966; for graphs of formulas: Tupper, 2001.)
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+formulas := import("formula.nox");
+Formula := formulas.Formula;
+Node := formulas.Node;
+Op := formulas.Op;
+
+export {
+    LANES,
+    Machine,
+    Range,
+}
+
+LANES := 64;
+
+Where := union { all:, some:, none: };
+
+// All the values of something: from `low` to `high`.
+Range := struct {
+    low: f64,
+    high: f64,
+    defined: Where = .all,           // where it has a value
+    smooth: bool = true,             // without jumps and poles
+};
+
+EVERYTHING := Range{ .low = -f64.inf, .high = f64.inf, .defined = .some, .smooth = false };
+NOTHING := Range{ .low = f64.nan, .high = f64.nan, .defined = .none, .smooth = false };
+
+Range.has := proc(self: Self, v: f64) -> bool { return self.defined != .none and !(self.low > v) and !(self.high < v) };
+
+only := proc(v: f64) -> Range { return .{ .low = v, .high = v } };
+
+// A formula with the numbers its letters stand for, ready to be worked out.
+// Each thread needs one of its own.
+Machine := struct {
+    nodes: *[]Node,
+    steps: *mut []u32,               // the nodes that change from place to place
+    rows: *mut [][LANES]f64,
+    ones: *mut []f64,
+    ranges: *mut []Range,
+};
+
+// (`a` is an arena)
+Machine.new := proc(a: Allocator, f: *Formula) -> Result(AllocError, Self) {
+    nodes := f*.nodes.elems;
+    n := nodes.len;
+    needed := try a.alloc(bool, n);
+    varies := try a.alloc(bool, n);
+    for i: in 0..n {
+        needed[i]* = false;
+        varies[i]* = false;
+    }
+    if n > 0 {
+        needed[f*.root]* = true;
+        needed[f*.second]* = true;
+    }
+    m := Self{
+        .nodes = nodes,
+        .steps = try a.alloc(u32, 0),
+        .rows = try a.alloc([LANES]f64, n),
+        .ones = try a.alloc(f64, n),
+        .ranges = try a.alloc(Range, n),
+    };
+    // (a node comes after those it is made of)
+    count: usize = 0;
+    for i: in 0..n {
+        k := n - 1 - i;
+        if !needed[k]* { continue }
+        node := nodes[k]*;
+        if takes(node.op) > 0 { needed[node.a]* = true }
+        if takes(node.op) > 1 { needed[node.b]* = true }
+    }
+    for i: in 0..n {
+        node := nodes[i]*;
+        if !needed[i]* { continue }
+        varies[i]* = node.op == .x or node.op == .y or takes(node.op) > 0 and varies[node.a]* or takes(node.op) > 1 and varies[node.b]*;
+        if varies[i]* {
+            count += 1;
+            continue;
+        }
+        v := node.value if node.op == .number else f*.values.elems[node.a]* if node.op == .param else apply(node.op, m.ones[node.a]*, m.ones[node.b]*);
+        m.ones[i]* = v;
+        m.ranges[i]* = only(v) if v == v else NOTHING;
+        for l: in 0..LANES { m.rows[i]*[l] = v }
+    }
+    m.steps = try a.alloc(u32, count);
+    k: usize = 0;
+    for i: in 0..n {
+        if needed[i]* and varies[i]* {
+            m.steps[k]* = u32.from(i);
+            k += 1;
+        }
+    }
+    return .{ .ok = m };
+};
+
+// How many others a node is made of.
+takes := proc(op: Op) -> usize {
+    switch op {
+        .number, .x, .y, .param do { return 0 }
+        .add, .sub, .mul, .div, .pow, .atan2, .min, .max, .modulo, .only do { return 2 }
+        else { return 1 }
+    }
+};
+
+// Works it out at one place; `value` then says what a node came to.
+Machine.at := proc(this: *mut Self, x: f64, y: f64, root: u32) -> f64 {
+    ones := this*.ones;
+    for s: in this*.steps {
+        node := this*.nodes[s*]*;
+        ones[s*]* = x if node.op == .x else y if node.op == .y else apply(node.op, ones[node.a]*, ones[node.b]*);
+    }
+    return ones[root]*;
+};
+
+Machine.value := proc(this: *Self, node: u32) -> f64 { return this*.ones[node]* };
+
+// Works it out at 64 places at once.
+Machine.block := proc(this: *mut Self, x: *[LANES]f64, y: *[LANES]f64, root: u32) -> *[LANES]f64 {
+    rows := this*.rows;
+    for s: in this*.steps {
+        node := this*.nodes[s*]*;
+        out := rows[s*];
+        a := rows[node.a]*&;
+        b := rows[node.b]*&;
+        switch node.op {
+            .x do { out* = x* }
+            .y do { out* = y* }
+            .add do {
+                for l: in 0..LANES { out*[l] = a*[l] + b*[l] }
+            }
+            .sub do {
+                for l: in 0..LANES { out*[l] = a*[l] - b*[l] }
+            }
+            .mul do {
+                for l: in 0..LANES { out*[l] = a*[l] * b*[l] }
+            }
+            .div do {
+                for l: in 0..LANES { out*[l] = a*[l] / b*[l] if b*[l] != 0.0 else f64.nan }
+            }
+            .sin do {
+                for l: in 0..LANES { out*[l] = math.sin(a*[l]) }
+            }
+            .cos do {
+                for l: in 0..LANES { out*[l] = math.cos(a*[l]) }
+            }
+            .sqrt do {
+                for l: in 0..LANES { out*[l] = math.sqrt(a*[l]) }
+            }
+            .pow do {
+                if node.b != node.a and this*.nodes[node.b]*.op == .number and b*[0] == 2.0 {
+                    for l: in 0..LANES { out*[l] = a*[l] * a*[l] }
+                } else {
+                    for l: in 0..LANES { out*[l] = power(a*[l], b*[l]) }
+                }
+            }
+            else {
+                for l: in 0..LANES { out*[l] = apply(node.op, a*[l], b*[l]) }
+            }
+        }
+    }
+    return rows[root]*&;
+};
+
+// All values over a box of places, or bounds a little wider.
+Machine.over := proc(this: *mut Self, x: Range, y: Range, root: u32) -> Range {
+    ranges := this*.ranges;
+    for s: in this*.steps {
+        node := this*.nodes[s*]*;
+        ranges[s*]* = x if node.op == .x else y if node.op == .y else apply_range(node.op, ranges[node.a]*, ranges[node.b]*, node.a == node.b);
+    }
+    return ranges[root]*;
+};
+
+// ---------------------------------------------------------------- numbers
+
+apply := proc(op: Op, a: f64, b: f64) -> f64 {
+    switch op {
+        .add do { return a + b }
+        .sub do { return a - b }
+        .mul do { return a * b }
+        // (1/0 has no value, as on paper)
+        .div do { return a / b if b != 0.0 else f64.nan }
+        .pow do { return power(a, b) }
+        .neg do { return -a }
+        .sin do { return math.sin(a) }
+        .cos do { return math.cos(a) }
+        .tan do { return math.tan(a) }
+        .asin do { return math.asin(a) }
+        .acos do { return math.acos(a) }
+        .atan do { return math.atan(a) }
+        .atan2 do { return math.atan2(a, b) }
+        .sinh do { return math.sinh(a) }
+        .cosh do { return math.cosh(a) }
+        .tanh do { return math.tanh(a) }
+        .exp do { return math.exp(a) }
+        .ln do { return math.log(a) if a > 0.0 else f64.nan }
+        .log10 do { return math.log10(a) if a > 0.0 else f64.nan }
+        .sqrt do { return math.sqrt(a) }
+        .cbrt do { return math.cbrt(a) }
+        .abs do { return math.fabs(a) }
+        .floor do { return math.floor(a) }
+        .ceil do { return math.ceil(a) }
+        .round do { return math.floor(a + 0.5) }
+        .sign do { return 1.0 if a > 0.0 else -1.0 if a < 0.0 else a }
+        .min do { return math.min(a, b) if a == a and b == b else f64.nan }
+        .max do { return math.max(a, b) if a == a and b == b else f64.nan }
+        .modulo do { return a - b * math.floor(a / b) }
+        .factorial do { return factorial(a) }
+        .only do { return a if b >= 0.0 else f64.nan }
+        .number, .x, .y, .param do { return f64.nan }
+    }
+};
+
+// (the cube root of -8 is -2 here, as on paper: an exponent that is a
+// fraction with an odd number below)
+power := proc(a: f64, b: f64) -> f64 {
+    if b == 2.0 { return a * a }
+    // (`pow(1, NaN)` is 1, but nothing to the power of what has no value has one)
+    if a != a or b != b or a == 0.0 and b < 0.0 { return f64.nan }
+    if a < 0.0 and b != math.floor(b) {
+        d := odd_below(b)? orelse return f64.nan;
+        out := math.pow(-a, b);
+        above := math.round(b * d);
+        return out if above * 0.5 == math.floor(above * 0.5) else -out;
+    }
+    return math.pow(a, b);
+};
+
+// For 1/3, 2/5 and the like: what is below the line, if it is odd.
+odd_below := proc(b: f64) -> ?f64 {
+    for q: usize in 3..=21 by 2 {
+        d := f64.from(q);
+        if math.fabs(b * d - math.round(b * d)) < 1.0e-13 * math.max(1.0, math.fabs(b * d)) { return d }
+    }
+    return null;
+};
+
+// x! for whole numbers, and Γ(x + 1) between them (Lanczos).
+factorial := proc(x: f64) -> f64 {
+    if x == math.floor(x) {
+        if x < 0.0 { return f64.nan }
+        if x > 170.0 { return f64.inf }
+        out: f64 = 1.0;
+        for i: usize in 2..=usize.from(x) { out *= f64.from(i) }
+        return out;
+    }
+    if x < -0.5 { return math.pi / (math.sin(math.pi * (x + 1.0)) * factorial(-x - 1.0)) }
+    if x > 171.0 { return f64.inf }
+    parts := [
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ];
+    sum: f64 = 0.99999999999980993;
+    for p: in parts&, i: usize in 1.. { sum += p* / (x + f64.from(i)) }
+    t := x + 7.5;
+    // (in two halves: the power alone would be too large)
+    half := math.pow(t, (x + 0.5) * 0.5);
+    return math.sqrt(2.0 * math.pi) * half * math.exp(-t) * half * sum;
+};
+
+// ---------------------------------------------------------------- ranges
+
+least := proc(a: Where, b: Where) -> Where {
+    if a == .none or b == .none { return .none }
+    return .some if a == .some or b == .some else .all;
+};
+
+// (0 times infinity is 0 here: the infinity is only a bound)
+times := proc(a: f64, b: f64) -> f64 { return 0.0 if a == 0.0 or b == 0.0 else a * b };
+
+product := proc(a: Range, b: Range) -> Range {
+    (p:, q:, r:, s:) = (times(a.low, b.low), times(a.low, b.high), times(a.high, b.low), times(a.high, b.high));
+    return .{ .low = math.min(math.min(p, q), math.min(r, s)), .high = math.max(math.max(p, q), math.max(r, s)) };
+};
+
+// (a hair wider, for what rounding took away)
+wider := proc(r: Range) -> Range {
+    out := r;
+    out.low = r.low - math.fabs(r.low) * 4.0e-16;
+    out.high = r.high + math.fabs(r.high) * 4.0e-16;
+    if out.low != out.low { out.low = -f64.inf }
+    if out.high != out.high { out.high = f64.inf }
+    return out;
+};
+
+apply_range := proc(op: Op, a: Range, b: Range, same: bool) -> Range {
+    two := takes(op) > 1;
+    defined := least(a.defined, b.defined) if two else a.defined;
+    if defined == .none { return NOTHING }
+    out := range_of(op, a, b, same);
+    if out.defined == .none { return NOTHING }
+    out.defined = least(out.defined, defined);
+    // (∞ - ∞ and 0·∞ have no value)
+    if endless(a) or two and endless(b) { out.defined = .some }
+    out.smooth = out.smooth and a.smooth and (!two or b.smooth);
+    return wider(out);
+};
+
+endless := proc(a: Range) -> bool { return a.low == -f64.inf or a.high == f64.inf };
+
+range_of := proc(op: Op, a: Range, b: Range, same: bool) -> Range {
+    switch op {
+        .add do { return .{ .low = a.low + b.low, .high = a.high + b.high } }
+        .sub do { return only(0.0) if same else .{ .low = a.low - b.high, .high = a.high - b.low } }
+        .mul do { return squared(a) if same else product(a, b) }
+        .div do {
+            if b.low > 0.0 or b.high < 0.0 { return product(a, .{ .low = 1.0 / b.high, .high = 1.0 / b.low }) }
+            if b.low == 0.0 and b.high == 0.0 { return NOTHING }
+            if b.low < 0.0 and b.high > 0.0 { return EVERYTHING }
+            part := Range{ .low = 1.0 / b.high, .high = f64.inf } if b.low == 0.0 else Range{ .low = -f64.inf, .high = 1.0 / b.low };
+            out := product(a, part);
+            out.defined = .some;
+            out.smooth = false;
+            return out;
+        }
+        .pow do { return power_range(a, b) }
+        .neg do { return .{ .low = -a.high, .high = -a.low } }
+        .sin do { return wave(a, 0.25) }
+        .cos do { return wave(a, 0.0) }
+        .tan do {
+            k := math.floor(a.low / math.pi + 0.5);
+            if !(math.floor(a.high / math.pi + 0.5) == k) { return EVERYTHING }
+            return rising(.tan, a);
+        }
+        .asin, .acos do {
+            if a.high < -1.0 or a.low > 1.0 { return NOTHING }
+            (low:, high:) = (math.max(a.low, -1.0), math.min(a.high, 1.0));
+            out := Range{ .low = math.asin(low), .high = math.asin(high) } if op == .asin else Range{ .low = math.acos(high), .high = math.acos(low) };
+            out.defined = .all if a.low >= -1.0 and a.high <= 1.0 else .some;
+            return out;
+        }
+        .atan do { return rising(.atan, a) }
+        .atan2 do {
+            if b.low <= 0.0 and a.low <= 0.0 and a.high >= 0.0 { return .{ .low = -math.pi, .high = math.pi, .smooth = false } }
+            (p:, q:, r:, s:) = (math.atan2(a.low, b.low), math.atan2(a.low, b.high), math.atan2(a.high, b.low), math.atan2(a.high, b.high));
+            return .{ .low = math.min(math.min(p, q), math.min(r, s)), .high = math.max(math.max(p, q), math.max(r, s)) };
+        }
+        .sinh do { return rising(.sinh, a) }
+        .cosh do {
+            (low:, high:) = (math.cosh(a.low), math.cosh(a.high));
+            return .{ .low = 1.0 if a.low <= 0.0 and a.high >= 0.0 else math.min(low, high), .high = math.max(low, high) };
+        }
+        .tanh do { return rising(.tanh, a) }
+        .exp do { return rising(.exp, a) }
+        .ln do { return above_zero(.ln, a, false) }
+        .log10 do { return above_zero(.log10, a, false) }
+        .sqrt do { return above_zero(.sqrt, a, true) }
+        .cbrt do { return rising(.cbrt, a) }
+        .abs do { return size_of(a) }
+        .floor do { return stairs(math.floor(a.low), math.floor(a.high)) }
+        .ceil do { return stairs(math.ceil(a.low), math.ceil(a.high)) }
+        .round do { return stairs(math.floor(a.low + 0.5), math.floor(a.high + 0.5)) }
+        .sign do { return stairs(apply(.sign, a.low, 0.0), apply(.sign, a.high, 0.0)) }
+        .min do { return .{ .low = math.min(a.low, b.low), .high = math.min(a.high, b.high) } }
+        .max do { return .{ .low = math.max(a.low, b.low), .high = math.max(a.high, b.high) } }
+        .modulo do {
+            if b.low == b.high and b.low > 0.0 and math.floor(a.low / b.low) == math.floor(a.high / b.low) {
+                return .{ .low = apply(.modulo, a.low, b.low), .high = apply(.modulo, a.high, b.low) };
+            }
+            // (what is far from 0 is rounded by more than b)
+            off := math.max(math.fabs(a.low), math.fabs(a.high)) * 4.0e-16;
+            out := Range{ .low = math.min(b.low, 0.0) - off, .high = math.max(b.high, 0.0) + off, .smooth = false };
+            if b.low <= 0.0 and b.high >= 0.0 { out.defined = .some }
+            return out;
+        }
+        .factorial do {
+            if a.low >= 0.5 { return .{ .low = factorial(a.low), .high = factorial(a.high) } }
+            // (between 0 and 1 it is never far below 1)
+            if a.low >= 0.0 { return .{ .low = 0.88, .high = math.max(1.0, factorial(a.high)) } }
+            return EVERYTHING;
+        }
+        .only do {
+            if b.high < 0.0 { return NOTHING }
+            if b.low >= 0.0 { return a }
+            out := a;
+            out.defined = .some;
+            out.smooth = false;
+            return out;
+        }
+        .number, .x, .y, .param do { return EVERYTHING }
+    }
+};
+
+rising := proc(op: Op, a: Range) -> Range {
+    out := Range{ .low = apply(op, a.low, 0.0), .high = apply(op, a.high, 0.0) };
+    if out.low != out.low { out.low = -f64.inf }
+    if out.high != out.high { out.high = f64.inf }
+    return out;
+};
+
+// What has a value only above 0 (`at_zero`: and there).
+above_zero := proc(op: Op, a: Range, at_zero: bool) -> Range {
+    if a.high < 0.0 or a.high == 0.0 and !at_zero { return NOTHING }
+    if a.low > 0.0 or a.low == 0.0 and at_zero { return rising(op, a) }
+    return .{ .low = 0.0 if at_zero else -f64.inf, .high = apply(op, a.high, 0.0), .defined = .some, .smooth = at_zero };
+};
+
+size_of := proc(a: Range) -> Range {
+    (low:, high:) = (math.fabs(a.low), math.fabs(a.high));
+    return .{ .low = 0.0 if a.low <= 0.0 and a.high >= 0.0 else math.min(low, high), .high = math.max(low, high) };
+};
+
+squared := proc(a: Range) -> Range {
+    s := size_of(a);
+    return .{ .low = s.low * s.low, .high = s.high * s.high };
+};
+
+stairs := proc(low: f64, high: f64) -> Range { return .{ .low = low, .high = high, .smooth = low == high } };
+
+// cos(a - quarter turns): 1 at every whole turn, -1 half a turn later.
+wave := proc(a: Range, shift: f64) -> Range {
+    if !(a.high - a.low < 2.0 * math.pi) { return .{ .low = -1.0, .high = 1.0 } }
+    (from:, to:) = (a.low / (2.0 * math.pi) - shift, a.high / (2.0 * math.pi) - shift);
+    (p:, q:) = (math.sin(a.low), math.sin(a.high)) if shift > 0.0 else (math.cos(a.low), math.cos(a.high));
+    top := math.floor(to) >= math.ceil(from);
+    foot := math.floor(to - 0.5) >= math.ceil(from - 0.5);
+    return .{ .low = -1.0 if foot else math.min(p, q), .high = 1.0 if top else math.max(p, q) };
+};
+
+power_range := proc(a: Range, b: Range) -> Range {
+    if b.low != b.high {
+        // e^(b ln a) where a is above 0, and below 0, for a whole b, the same with either sign
+        s := size_of(a);
+        if s.high == 0.0 { return .{ .low = 0.0, .high = 1.0, .defined = .some, .smooth = false } }
+        p := product(above_zero(.ln, s, false), b);
+        out := rising(.exp, p);
+        // (what `ln` rounded away grows with the power)
+        off := 4.0e-16 * (1.0 + math.max(math.fabs(p.low), math.fabs(p.high)));
+        if off < 1.0 { (out.low, out.high) = (out.low * (1.0 - off), out.high * (1.0 + off)) }
+        if a.low <= 0.0 {
+            out.low = -out.high if a.low < 0.0 else 0.0;
+            out.defined = .some;
+            out.smooth = false;
+        }
+        return out;
+    }
+    k := b.low;
+    if k == 0.0 { return only(1.0) }
+    if k == 2.0 { return squared(a) }
+    whole := k == math.floor(k);
+    if !whole and odd_below(k) == null {
+        if a.high < 0.0 { return NOTHING }
+        out := Range{ .low = math.max(a.low, 0.0), .high = a.high, .defined = .all if a.low >= 0.0 else .some };
+        (p:, q:) = (math.pow(out.low, k), math.pow(out.high, k));
+        out.low = math.min(p, q);
+        out.high = math.max(p, q);
+        out.smooth = k > 0.0 or a.low > 0.0;
+        return out;
+    }
+    (p:, q:) = (power(a.low, k), power(a.high, k));
+    inside := a.low <= 0.0 and a.high >= 0.0;
+    if !inside { return .{ .low = math.min(p, q), .high = math.max(p, q) } }
+    if k < 0.0 {
+        if power(-1.0, k) < 0.0 { return EVERYTHING }
+        return .{ .low = math.min(p, q), .high = f64.inf, .defined = .some, .smooth = false };
+    }
+    if power(-1.0, k) < 0.0 { return .{ .low = p, .high = q } }
+    return .{ .low = 0.0, .high = math.max(p, q) };
+};

@@ -1,0 +1,97 @@
+// Ticks: round numbers, never too many, with labels that can be told apart.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+testing := std.testing;
+Error := std.Error;
+scale := import("../plot/scale.nox");
+Scale := scale.Scale;
+
+labels := proc(s: Scale, count: scale.Count, room: f64, expected: *[]*str) -> Result(Error) {
+    arena := std.heap.ArenaAllocator.new(testing.allocator);
+    defer arena mut&.drop();
+    made := try scale.ticks(arena mut&.allocator(), s&, count, room);
+    k: usize = 0;
+    for t: in made {
+        if t*.label.len == 0 { continue }
+        if k < expected.len { try testing.expect_equal_strings(expected[k]*, t*.label) }
+        k += 1;
+    }
+    try testing.expect_equal(expected.len, k);
+    return .ok;
+};
+
+test_labels := proc() -> Result(Error) {
+    try labels(.{ .low = 0.0, .high = 1.0, .to = 100.0 }, .numbers, 20.0, ["0"&, "0.2"&, "0.4"&, "0.6"&, "0.8"&, "1.0"&]&);
+    try labels(.{ .low = -3.0, .high = 12.0, .to = 100.0 }, .numbers, 30.0, ["0"&, "5"&, "10"&]&);
+    try labels(.{ .low = 0.0, .high = 3.0e6, .to = 100.0 }, .numbers, 30.0, ["0"&, "1\u{202f}000\u{202f}000"&, "2\u{202f}000\u{202f}000"&, "3\u{202f}000\u{202f}000"&]&);
+    try labels(.{ .low = 0.0, .high = 6.0e9, .to = 100.0 }, .numbers, 30.0, ["0"&, "2×10⁹"&, "4×10⁹"&, "6×10⁹"&]&);
+    try labels(.{ .low = 0.0, .high = 1.0e-5, .to = 100.0 }, .numbers, 45.0, ["0"&, "5×10⁻⁶"&, "10×10⁻⁶"&]&);
+    try labels(.{ .low = -math.pi, .high = math.pi, .to = 100.0 }, .pi, 25.0, ["−π"&, "−π/2"&, "0"&, "π/2"&, "π"&]&);
+    try labels(.{ .kind = .log, .low = 0.01, .high = 100.0, .to = 200.0 }, .numbers, 30.0, ["0.01"&, "0.1"&, "1"&, "10"&, "100"&]&);
+    return .ok;
+};
+
+// Any range at all: the ticks are in it, in order, as many as there is room
+// for, and no two of them have the same label.
+test_any_range := proc() -> Result(Error) {
+    random := std.random.Xoshiro256.new(11);
+    r := random mut&.random();
+    for _ in 0..3000 {
+        arena := std.heap.ArenaAllocator.new(testing.allocator);
+        defer arena mut&.drop();
+        size := math.pow(10.0, r.float(f64) * 40.0 - 20.0);
+        // (at most a few thousand times as far from 0 as it is long)
+        low := (r.float(f64) - 0.5) * size * math.pow(10.0, r.float(f64) * 3.0);
+        s := Scale{ .low = low, .high = low + size, .from = 0.0, .to = 400.0 };
+        room := 20.0 + r.float(f64) * 60.0;
+        made := try scale.ticks(arena mut&.allocator(), s&, .numbers, room);
+        try testing.expect(made.len >= 1 and f64.from(made.len) <= 400.0 / room + 1.5);
+        for t: in made, i: usize in 0.. {
+            try testing.expect(t*.at >= low - size * 1.0e-6 and t*.at <= low + size * 1.000001);
+            if i > 0 {
+                try testing.expect(t*.at > made[i - 1]*.at);
+                try testing.expect(!t*.label.eq(made[i - 1]*.label));
+            }
+        }
+    }
+    return .ok;
+};
+
+test_log_ranges := proc() -> Result(Error) {
+    random := std.random.Xoshiro256.new(12);
+    r := random mut&.random();
+    for _ in 0..2000 {
+        arena := std.heap.ArenaAllocator.new(testing.allocator);
+        defer arena mut&.drop();
+        low := math.pow(10.0, r.float(f64) * 500.0 - 250.0);
+        high := low * math.pow(10.0, r.float(f64) * 40.0 + 0.001);
+        s := Scale{ .kind = .log, .low = low, .high = high, .from = 0.0, .to = 400.0 };
+        made := try scale.ticks(arena mut&.allocator(), s&, .numbers, 40.0);
+        try testing.expect(made.len < 500);
+        for t: in made { try testing.expect(t*.at >= low * 0.999999 and t*.at <= high * 1.000001) }
+    }
+    return .ok;
+};
+
+test_there_and_back := proc() -> Result(Error) {
+    for s: in [Scale{ .low = -3.0, .high = 9.0, .from = 20.0, .to = 500.0 }, Scale{ .low = 9.0, .high = 10.0, .from = 300.0, .to = 10.0 }, Scale{ .kind = .log, .low = 0.001, .high = 50.0, .from = 0.0, .to = 640.0 }]& {
+        for i: in 1..10 {
+            v := s*.low + (s*.high - s*.low) * f64.from(i) / 10.0;
+            try testing.expect(math.fabs(s.value(s.place(v)) - v) < 1.0e-9 * (math.fabs(v) + 1.0));
+        }
+        try testing.expect(math.fabs(s.place(s*.low) - s*.from) < 1.0e-9);
+        try testing.expect(math.fabs(s.place(s*.high) - s*.to) < 1.0e-9);
+    }
+    return .ok;
+};
+
+test_steps := proc() -> Result(Error) {
+    for (least:, step:) in [(0.3, 0.5), (0.2, 0.2), (0.21, 0.5), (0.51, 1.0), (7.0, 10.0), (1100.0, 2000.0), (0.00003, 0.00005)] {
+        try testing.expect_equal(step, scale.step_for(least));
+    }
+    try testing.expect_equal(1.0, scale.step_for(0.0));
+    try testing.expect_equal(1.0, scale.step_for(f64.nan));
+    try testing.expect_equal(1.0, scale.step_for(f64.inf));
+    return .ok;
+};

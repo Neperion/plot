@@ -1,0 +1,528 @@
+// A plot in a window or a page: `view(u, "wave"&, wave mut&, box, body)` is a
+// widget of ui like any other, and `show` a window around one.
+//
+// The body is the same as for a file. It is called for each picture, so
+// what it shows is what the program's data is now; there is nothing to
+// update, and nothing that could be out of date.
+//
+//   the wheel          nearer and farther, around the pointer (over an axis: that axis alone)
+//   dragging           moves the plot
+//   the right button   a box to look into
+//   a double click     back to where it began
+//   a name, clicked    hides that series, or shows it again
+//   arrows, + - 0      the same from the keyboard
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+math := std.math;
+ui := import("ui");
+figure := import("figure.nox");
+scene := import("scene.nox");
+scale := import("scale.nox");
+color := import("color.nox");
+raster := import("raster.nox");
+lettering := import("lettering.nox");
+marks := import("marks.nox");
+Error := import("errors.nox").Error;
+Plot := figure.Plot;
+Figure := figure.Figure;
+Span := figure.Span;
+Scale := scale.Scale;
+Ui := ui.Ui;
+Pool := std.jobs.Pool;
+
+export {
+    Seen,
+    View,
+    show,
+    view,
+}
+
+// What a window shows of a plot, and what the person did to it. The program
+// keeps one for each plot, and may change `x` and `y` at any time.
+View := struct {
+    x: ?Span = null,                 // null: all that there is
+    y: ?Span = null,
+    theme: ?color.Theme = null,      // null: the colours of the window
+    still: bool = false,             // it can't be moved (its values are still read off)
+    allocator: Allocator = std.heap.allocator,
+    // Internal.
+    hidden: List(*str) = .{ },
+    arena: ?std.heap.ArenaAllocator = null,
+    fonts: ?lettering.Fonts = null,
+    faces: List(Face) = .{ },
+    faces_of: usize = 0,
+    pool: ?*mut Pool = null,
+    threads: bool = false,           // asked for
+    image: ui.ImageId = 0,
+    drawn: u64 = 0,                  // what the picture shows
+    began: ?f64 = null,
+    home: ?[2]?Span = null,          // where it began
+    goal: ?[2]Span = null,           // where the wheel is taking it
+    last: ?Last = null,
+    from: ?Held = null,
+    look_from: ?[2]f32 = null,       // a corner of the box that is being drawn
+    margins: [2]f32 = [0.0, 0.0],    // the most room that its labels took since it was moved
+};
+
+// The layout of the picture that the person sees.
+Last := struct { sx: Scale, sy: Scale, plane: scene.Rect, x: Span, y: Span, near: ?usize, spots: *[]figure.Spot, parts: bool };
+
+// What the pointer took hold of.
+Held := struct { mouse: [2]f32, x: Span, y: Span, handle: ?usize, moved: bool = false };
+
+Face := struct { size: f32, bold: bool, font: ui.Font };
+
+// What a plot says of itself after it is drawn.
+Seen := struct {
+    at: ?[2]f64 = null,              // the pointer, in the plot's numbers
+    clicked: bool = false,
+    error: ?Error = null,            // why there is no plot
+};
+
+View.drop := proc(this: *mut Self) {
+    a := this*.allocator;
+    if this*.pool? => p: { p.stop() }
+    if this*.arena != null { this*.arena? mut&.drop() }
+    for h: in this*.hidden.elems { a.free(raw(h*)) }
+    this*.hidden mut&.drop(a);
+    this*.faces mut&.drop(a);
+    this* = undefined;
+};
+
+raw := proc(text: *str) -> *[]u8 { return text };
+
+// Back to where it began.
+View.reset := proc(this: *mut Self) {
+    this*.goal = null;
+    home := this*.home? orelse return;
+    this*.x = home[0];
+    this*.y = home[1];
+};
+
+// ---------------------------------------------------------------- what the person does
+
+mixed := proc(a: Span, b: Span, k: f64) -> Span {
+    return .{ .from = a.from + (b.from - a.from) * k, .to = a.to + (b.to - a.to) * k };
+};
+
+// The range between two places of the picture.
+between := proc(s: *Scale, from: f64, to: f64) -> ?Span {
+    (a:, b:) = (s.value(from), s.value(to));
+    (low:, high:) = (math.min(a, b), math.max(a, b));
+    // (as near as numbers go, and as far)
+    if !(high - low > 1.0e-12 * math.max(math.fabs(low), math.fabs(high))) or high - low > 1.0e300 or s*.kind == .log and low <= 0.0 { return null }
+    return .{ .from = low, .to = high };
+};
+
+// `k` times as much of an axis, with the place `at` where it is.
+View.zoomed := proc(_: *Self, s: *Scale, range: Span, at: f64, k: f64) -> Span {
+    t := s*;
+    (t.low, t.high) = (range.from, range.to);
+    return between(t&, at + (s*.from - at) * k, at + (s*.to - at) * k)? orelse range;
+};
+
+// Shows `k` times as much, with the place `at` of the picture where it is, in
+// one direction or both.
+View.zoom := proc(this: *mut Self, l: *Last, at: [2]f32, k: f64, x: bool, y: bool) {
+    now := [this*.x? orelse l*.x, this*.y? orelse l*.y];
+    to := this*.goal? orelse now;
+    if x { to[0] = this.zoomed(l*.sx&, to[0], f64.from(at[0]), k) }
+    if y { to[1] = this.zoomed(l*.sy&, to[1], f64.from(at[1]), k) }
+    (this*.x, this*.y) = (now[0], now[1]);
+    this*.goal = to;
+};
+
+// (Internal.) What the pointer, the wheel and the keys did since the last
+// picture.
+View.input := proc(this: *mut Self, u: *mut Ui, c: ui.Canvas, focused: bool) -> ?figure.Grab {
+    now := this*.last? orelse return null;
+    l := now&;
+    if l*.parts { return null }
+    input := u*.input&;
+    p := l*.plane;
+    grab: ?figure.Grab = null;
+    if c.pointer? => at: {
+        // the wheel (within an area that scrolls it needs Ctrl)
+        notches := input*.wheel[1];
+        if !this*.still and notches != 0.0 and (u*.hovered_scroll == 0 or input*.mods.ctrl) {
+            left := at[0] < p.x;
+            below := at[1] > p.y + p.h;
+            this.zoom(l, at, math.pow(1.25, -f64.from(notches)), !left, !below);
+        }
+        if input*.pressed[0] and c.press.held {
+            this*.from = .{ .mouse = at, .x = this*.x? orelse l*.x, .y = this*.y? orelse l*.y, .handle = l*.near };
+            if input*.clicks == 2 and !this*.still { this.reset() }
+        }
+        if input*.pressed[2] and !this*.still and p.has(at) { this*.look_from = at }
+        if this*.look_from? => from: and input*.released[2] {
+            if math.fabs(at[0] - from[0]) > 5.0 and math.fabs(at[1] - from[1]) > 5.0 {
+                x := between(l*.sx&, f64.from(from[0]), f64.from(at[0]))? orelse l*.x;
+                y := between(l*.sy&, f64.from(from[1]), f64.from(at[1]))? orelse l*.y;
+                (this*.x, this*.y) = (this*.x? orelse l*.x, this*.y? orelse l*.y);
+                this*.goal = [x, y];
+            }
+        }
+        dragged := false;
+        if this*.from? => held: { dragged = held.moved }
+        if c.press.clicked and !dragged {
+            for s: in l*.spots {
+                if s*.at.has(at) { this.toggle(s*.name) }
+            }
+        }
+    }
+    if input*.released[2] or input.key(.escape) { this*.look_from = null }
+    if this*.from? => held: {
+        if !c.press.held { this*.from = null } else if c.pointer? => at: {
+            (dx:, dy:) = (at[0] - held.mouse[0], at[1] - held.mouse[1]);
+            if held.moved or math.fabs(dx) + math.fabs(dy) > 3.0 {
+                this*.from = .{ .mouse = held.mouse, .x = held.x, .y = held.y, .handle = held.handle, .moved = true };
+                if held.handle? => h: {
+                    // (it stays within the plot)
+                    (x:, y:) = (math.clamp(at[0], p.x, p.x + p.w), math.clamp(at[1], p.y, p.y + p.h));
+                    grab = .{ .handle = h, .to = [l*.sx&.value(f64.from(x)), l*.sy&.value(f64.from(y))] };
+                } else if !this*.still {
+                    this*.goal = null;
+                    this*.x = moved(l*.sx, held.x, f64.from(dx));
+                    this*.y = moved(l*.sy, held.y, f64.from(dy));
+                }
+            }
+        }
+    }
+    if focused and !this*.still { this.keys(u, l) }
+    // on the way to where the wheel leads
+    if this*.goal? => g: {
+        k := 1.0 - math.exp(-math.clamp(u*.now - u*.last_now, 0.0, 0.1) * 22.0) if u*.motion else 1.0;
+        (x:, y:) = (mixed(this*.x? orelse g[0], g[0], k), mixed(this*.y? orelse g[1], g[1], k));
+        near := proc(a: Span, b: Span) -> bool { return math.fabs(a.from - b.from) + math.fabs(a.to - b.to) < 1.0e-3 * (b.to - b.from) };
+        if near(x, g[0]) and near(y, g[1]) {
+            (x, y) = (g[0], g[1]);
+            this*.goal = null;
+        } else {
+            u.wake(u*.now);
+        }
+        (this*.x, this*.y) = (x, y);
+    }
+    return grab;
+};
+
+// A range as it was when the drag began, moved by `d` of the picture's points.
+moved := proc(s: Scale, was: Span, d: f64) -> Span {
+    t := s;
+    (t.low, t.high) = (was.from, was.to);
+    return between(t&, s.from - d, s.to - d)? orelse was;
+};
+
+// (Internal.) The keys, when the plot has the keyboard.
+View.keys := proc(this: *mut Self, u: *mut Ui, l: *Last) {
+    input := u*.input&;
+    u.keep_arrows(true, true);
+    p := l*.plane;
+    (dx:, dy:) = (f64.from(0.0), f64.from(0.0));
+    if input.key(.left) { dx += 0.1 }
+    if input.key(.right) { dx -= 0.1 }
+    if input.key(.up) { dy += 0.1 }
+    if input.key(.down) { dy -= 0.1 }
+    if dx != 0.0 or dy != 0.0 {
+        now := [this*.x? orelse l*.x, this*.y? orelse l*.y];
+        to := this*.goal? orelse now;
+        (this*.x, this*.y) = (now[0], now[1]);
+        this*.goal = [moved(l*.sx, to[0], dx * f64.from(p.w)), moved(l*.sy, to[1], dy * f64.from(p.h))];
+    }
+    middle: [2]f32 = [p.x + p.w * 0.5, p.y + p.h * 0.5];
+    switch input.first_char()? orelse ' ' {
+        '+', '=' do { this.zoom(l, middle, 0.8, true, true) }
+        '-' do { this.zoom(l, middle, 1.25, true, true) }
+        '0' do { this.reset() }
+        else { }
+    }
+};
+
+// (Internal.) Where a name is in the list of the hidden ones.
+View.is_hidden := proc(this: *Self, name: *str) -> ?usize {
+    for h: in this*.hidden.elems, i: usize in 0.. {
+        if h*.eq(name) { return i }
+    }
+    return null;
+};
+
+// Hides a series, or shows it again.
+View.toggle := proc(this: *mut Self, name: *str) {
+    a := this*.allocator;
+    if this.is_hidden(name)? => i: {
+        a.free(raw(this*.hidden mut&.remove(i)));
+        return;
+    }
+    copy := a.dupe(raw(name)).ok orelse return;
+    if this*.hidden mut&.append(a, (*str).from_unchecked(copy)) == .err { a.free(copy) }
+};
+
+// ---------------------------------------------------------------- letters
+
+// The plot's texts in the window's own fonts, at the sizes it needs.
+Letters := struct { u: *mut Ui, view: *mut View };
+
+Letters.font := proc(this: *Self, size: f32, bold: bool) -> ui.Font {
+    v := this*.view;
+    fonts := this*.u*.fonts mut&;
+    for f: in v*.faces.elems {
+        if f*.size == size and f*.bold == bold { return f*.font }
+    }
+    base: ui.Font = .bold if bold else .regular;
+    font := fonts.sized(base, size).ok orelse return base;
+    _ = v*.faces mut&.append(v*.allocator, .{ .size = size, .bold = bold, .font = font });
+    return font;
+};
+
+letters_width := proc(ctx: usize, bytes: *str, size: f32, bold: bool) -> f32 {
+    l := (*Letters).from(ctx);
+    return l*.u*.fonts&.get(l.font(size, bold)).measure(bytes);
+};
+
+// ---------------------------------------------------------------- the picture
+
+// The colours of a window, for a plot in it.
+theme_of := proc(t: *ui.Theme) -> color.Theme {
+    c := proc(c: ui.Color) -> color.Color { return .{ .r = c.r, .g = c.g, .b = c.b, .a = 255 } };
+    paper := c(t*.background);
+    light := u32.from(paper.r) * 3 + u32.from(paper.g) * 6 + u32.from(paper.b) > 1280;
+    out := color.LIGHT if light else color.DARK;
+    out.paper = paper;
+    out.ink = c(t*.text);
+    out.muted = c(t*.text_dim);
+    out.grid = color.over(color.fade(out.ink, 0.10), paper);
+    out.axis = color.over(color.fade(out.ink, 0.32), paper);
+    return out;
+};
+
+// The colour that series `slot` (0 to 7) has in a plot of this window: for a
+// list of the series beside it (null: none, so nothing is seen).
+View.color := proc(this: *Self, u: *Ui, slot: ?usize) -> ui.Color {
+    t := this*.theme? orelse theme_of(u*.theme&);
+    i := slot? orelse return ui.CLEAR;
+    return colour(t.series[i % 8]);
+};
+
+// (Internal.) Gets ready in the first picture.
+View.start := proc(this: *mut Self, u: *mut Ui) {
+    if this*.arena == null { this*.arena = std.heap.ArenaAllocator.new(this*.allocator) }
+    if this*.fonts == null { this*.fonts = lettering.Fonts.new().ok }
+    if this*.home == null { this*.home = [this*.x, this*.y] }
+    if !this*.threads {
+        // (a page has one thread: then it is drawn on that)
+        this*.threads = true;
+        this*.pool = std.jobs.Pool.start(this*.allocator, .{ }).ok orelse null;
+    }
+    // fonts of their own, once for each Ui: what ours lack comes from Inter
+    if this*.faces_of != usize.from(u) {
+        this*.faces_of = usize.from(u);
+        this*.faces mut&.clear();
+        _ = u*.fonts mut&.add_fallback(lettering.REGULAR&);
+    }
+    if this*.began == null { this*.began = u*.now }
+};
+
+join := proc(h: u64, next: u64) -> u64 { return (h ^ next).hash() };
+
+// A number that changes when the picture does.
+picture_key := proc(s: *scene.Scene, k: f32) -> u64 {
+    h := join(u64.from(u32.bitcast(k)), std.hash.bytes(([*]u8).from(s*.points.elems.ptr)[0..s*.points.elems.len * 8]));
+    for v: in [s*.size[0], s*.size[1]]& { h = join(h, u64.from(u32.bitcast(v*))) }
+    for c: in s*.cmds.elems {
+        if c* == .text { continue }
+        h = join(h, std.hash.bytes(([*]u8).from(c)[0..scene.Cmd.size]));
+        if c*.picture => p: { h = join(h, std.hash.bytes(([*]u8).from(p.pixels.ptr)[0..p.pixels.len * 4])) }
+    }
+    return h;
+};
+
+colour := proc(c: color.Color) -> ui.Color { return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a } };
+
+// (Internal.) Draws the picture and hands it to the window.
+View.show := proc(this: *mut Self, u: *mut Ui, c: ui.Canvas, fig: *mut Figure, letters: *Letters) {
+    s := fig*.s&;
+    k := u*.scale;
+    key := picture_key(s, k);
+    if key != this*.drawn or this*.image == 0 {
+        fonts := this*.fonts? orelse return;
+        pic := raster.render(fig*.a, s, fonts&, k, this*.pool, false).ok orelse return;
+        if this*.image == 0 { this*.image = u.add_picture(pic&) } else {
+            u.set_image(this*.image, pic.width, pic.height, ([*]u8).from(pic.pixels.ptr)[0..pic.pixels.len * 4]);
+        }
+        this*.drawn = key;
+    }
+    size := u.image_size(this*.image);
+    c.image(this*.image, .{ .w = f32.from(size[0]) / k, .h = f32.from(size[1]) / k });
+    for cmd: in s*.cmds.elems {
+        t := cmd*.text orelse continue;
+        font := letters.font(t.size, t.bold);
+        face := u*.fonts&.get(font);
+        w := face.measure(t.text) if t.anchor != .start else 0.0;
+        x := t.at[0] - (w if t.anchor == .end else w * 0.5);
+        c.text([x, t.at[1] - face*.ascent], f"{t.text}", colour(t.color), font);
+    }
+};
+
+// The values under the pointer: a line, a ring on each series, and a box
+// that says what they are.
+View.readout := proc(this: *Self, u: *mut Ui, c: ui.Canvas, fig: *mut Figure, letters: *Letters) {
+    at := fig*.pointer? orelse return;
+    root := fig*.root? orelse return;
+    q := root.under(at)? orelse return;
+    p := q*.plane;
+    t := fig*.theme&;
+    hovers := fig*.hovers.elems;
+    if hovers.len == 0 or this*.look_from != null { return }
+    c.line([hovers[0]*.at[0], p.y], [hovers[0]*.at[0], p.y + p.h], 1.0, colour(color.fade(t*.ink, 0.25)));
+    font := letters.font(t*.text, false);
+    face := u*.fonts&.get(font);
+    row := t*.text * 1.5;
+    // what each says
+    Line := struct { name: *str, value: *str, color: color.Color };
+    lines := List(Line){ };
+    head := q.said(hovers[0]*.x, true);
+    wide := face.measure(head);
+    for h: in hovers {
+        value := h*.text if h*.text.len > 0 else q.said(h*.y, false);
+        wide = math.max(wide, face.measure(h*.name) + face.measure(value) + (34.0 if h*.name.len > 0 else 18.0));
+        fig.keep(lines mut&.append(fig*.a, .{ .name = h*.name, .value = value, .color = h*.color }));
+        c.circle(h*.at, 4.5, colour(h*.color), colour(t*.paper), 2.0);
+    }
+    (w:, h:) = (wide + 20.0, row * f32.from(lines.elems.len + 1) + 12.0);
+    // beside the pointer, on the side where there is room
+    x := at[0] + 16.0 if at[0] + 16.0 + w < c.size[0] else at[0] - 16.0 - w;
+    y := math.clamp(at[1] - h * 0.5, 4.0, math.max(4.0, c.size[1] - h - 4.0));
+    c.rect(.{ .x = x - 1.0, .y = y - 1.0, .w = w + 2.0, .h = h + 2.0 }, colour(t*.axis), 7.0);
+    c.rect(.{ .x = x, .y = y, .w = w, .h = h }, colour(t*.paper), 6.0);
+    c.text([x + 10.0, y + 6.0], f"{head}", colour(t*.muted), font);
+    for l: in lines.elems, i: usize in 1.. {
+        top := y + 6.0 + row * f32.from(i);
+        c.circle([x + 14.0, top + t*.text * 0.6], 4.0, colour(l*.color));
+        c.text([x + 24.0, top], f"{l*.name}", colour(t*.ink), font);
+        c.text([x + w - 10.0 - face.measure(l*.value), top], f"{l*.value}", colour(t*.ink), font);
+    }
+};
+
+// The plot of a figure that a place is in.
+Plot.under := proc(this: *mut Self, at: [2]f32) -> ?*mut Plot {
+    for q: in this*.parts.elems {
+        if q*.under(at)? => found: { return found }
+    }
+    return this if this*.parts.elems.len == 0 and this*.plane.has(at) else null;
+};
+
+// A value as finely as the picture shows it.
+Plot.said := proc(this: *mut Self, v: f64, across: bool) -> *str {
+    fig := this*.fig;
+    axis := this*.ax& if across else this*.ay&;
+    if axis*.names? => names: {
+        i := math.round(v);
+        if i >= 0.0 and i < f64.from(names.len) { return names[usize.from(i)]* }
+    }
+    s := this*.sx& if across else this*.sy&;
+    if s*.kind == .log { return fig.got(marks.short(fig*.a, v))? orelse return ""& }
+    step := math.pow(10.0, math.floor(math.log10(math.fabs(s*.high - s*.low) / 300.0)));
+    if !(step > 0.0) { return ""& }
+    said := fig.got(scale.number(fig*.a, math.round(v / step) * step, step, math.max(math.fabs(s*.low), math.fabs(s*.high))))? orelse return ""&;
+    label := axis*.label;
+    return fig.text(f"{label} {said}") if across and label.len > 0 and label.len < 12 else said;
+};
+
+// ---------------------------------------------------------------- the widget
+
+// The widget: a plot in `box`, `body` says what it shows.
+//
+//     _ = plot_ui.view(u, "wave"&, this*.wave mut&, .{ .width = .grow, .height = .grow }, proc(p:) {
+//         p.curve(proc(x:) -> { return math.sin(x * this*.speed) }, "wave");
+//     });
+view := proc(u: *mut Ui, name: *str, this: *mut View, box: ui.Box, body: proc(p: *mut Plot)) -> Seen {
+    c := u.canvas(name, box);
+    focused := u.focusable(c.element, c.press);
+    this.start(u);
+    if c.size[0] < 40.0 or c.size[1] < 40.0 {
+        // (its size is known in the next picture)
+        u.wake(u*.now);
+        return .{ };
+    }
+    grab := this.input(u, c, focused);
+    held := this*.from != null and this*.from?.handle != null and this*.last != null;
+    letters := Letters{ .u = u, .view = this };
+    // (what the last picture was made of is needed no more)
+    this*.arena? mut&.reset(.retain_capacity);
+    fig := Figure{
+        .a = this*.arena? mut&.allocator(),
+        .s = .{ .a = this*.arena? mut&.allocator(), .size = c.size, .paper = color.LIGHT.paper },
+        .theme = this*.theme? orelse theme_of(u*.theme&),
+        .measure = .{ .ctx = usize.from(letters&), .width = letters_width& },
+        .pool = this*.pool,
+        .resolution = f64.from(u*.scale),
+        .pointer = c.pointer,
+        .hidden = this*.hidden.elems,
+        // (while a point is dragged the ranges stay)
+        .view_x = this*.last?.x if held and this*.x == null else this*.x,
+        .view_y = this*.last?.y if held and this*.y == null else this*.y,
+        .steady = this*.margins,
+        .grab = grab,
+        .seconds = u*.now - this*.began?,
+    };
+    fig.s.paper = fig.theme.paper;
+    while fig mut&.next() { body(fig.root?) }
+    if fig.why? => e: {
+        c.text([12.0, 12.0], f"{e.describe()}", u*.theme.danger);
+        this*.last = null;
+        return .{ .error = e };
+    }
+    this.show(u, c, fig mut&, letters&);
+    this.readout(u, c, fig mut&, letters&);
+    if this*.look_from? => from: and c.pointer != null {
+        at := c.pointer?;
+        accent := u*.theme.accent;
+        r := ui.Rect{ .x = math.min(from[0], at[0]), .y = math.min(from[1], at[1]), .w = math.fabs(at[0] - from[0]), .h = math.fabs(at[1] - from[1]) };
+        c.rect(r, .{ .r = accent.r, .g = accent.g, .b = accent.b, .a = 40 }, 2.0);
+    }
+    root := fig.root?;
+    (cell:, plane:) = (root*.cell, root*.plane);
+    this*.margins = [plane.x - cell.x, cell.x + cell.w - plane.x - plane.w] if this*.x != null or this*.y != null else [0.0, 0.0];
+    this*.last = .{
+        .sx = root*.sx,
+        .sy = root*.sy,
+        .plane = root*.plane,
+        .x = .{ .from = root*.ax.low, .to = root*.ax.high },
+        .y = .{ .from = root*.ay.low, .to = root*.ay.high },
+        .near = fig.near,
+        .spots = fig.spots.elems,
+        .parts = root*.parts.elems.len > 0,
+    };
+    if fig.moving { u.wake(u*.now) }
+    seen := Seen{ .clicked = c.press.clicked };
+    if c.pointer? => at: and root*.plane.has(at) { seen.at = [root*.sx&.value(f64.from(at[0])), root*.sy&.value(f64.from(at[1]))] }
+    return seen;
+};
+
+with T: type {
+    // A window with one plot, until it is closed. `body` says what is in it,
+    // from the program's `data`:
+    //
+    //     try plot_ui.show(.{ .title = "Walks"& }, walks mut&, proc(w:, p:) {
+    //         p.line(plot.every(1.0), w*.places, "a walk");
+    //     });
+    //
+    // In a page it returns at once, so `data` must outlive `main` (a `static`).
+    show := proc(options: ui.RunOptions, data: *mut T, body: proc(*mut T, *mut Plot)) -> Result(ui.MediaError) {
+        a := options.allocator;
+        kept := a.create(Shown(T)).ok orelse return .out_of_memory;
+        kept* = .{ .data = data, .view = .{ .allocator = a } };
+        result := ui.run(options, kept, proc(k: *mut Shown(T), u: *mut Ui) {
+            _ = view(u, "plot"&, k*.view mut&, .{ .width = .grow, .height = .grow }, proc(p:) { body(k*.data, p) });
+        });
+        if builtin.target.arch != .wasm32 or result != .ok {
+            kept*.view mut&.drop();
+            a.destroy(kept);
+        }
+        return result;
+    };
+}
+
+Shown := proc(T: type) -> type {
+    return struct { data: *mut T, view: View };
+};

@@ -1,0 +1,164 @@
+// What a plot does in a window: a calculator, a line of two million values,
+// points to drag, a moving one, and a picture of a quarter of a million
+// points that is made anew as its numbers change.
+//
+//     nox run -O fast examples/live.nox
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+ui := import("ui");
+plot := import("../plot.nox");
+plot_ui := import("../plot_ui.nox");
+calculator := import("calculator.nox");
+
+export { Live }
+
+Live := struct {
+    tab: usize = 0,
+    calculator: calculator.Calculator = .{ },
+    signal: Signal = .{ },
+    line: Fit = .{ },
+    waves: Waves = .{ },
+    attractor: Attractor = .{ },
+};
+
+BOX := ui.Box{ .width = .grow, .height = .grow };
+TABS := ["Calculator"&, "Two million values"&, "Points to drag"&, "Moving"&, "A crowd"&];
+
+Live.show := proc(this: *mut Self, u: *mut ui.Ui) {
+    u.column(.{ .width = .grow, .height = .grow }, proc() {
+        // (a phone has no room for five tabs)
+        if u*.size[0] < 620.0 {
+            u.column(.{ .width = .grow, .padding = ui.Insets.all(10.0) }, proc() { _ = u.dropdown("examples"&, TABS&[..], this*.tab mut&) });
+        } else {
+            _ = u.tabs("examples"&, TABS&[..], this*.tab mut&);
+        }
+        switch this*.tab {
+            0 do { this*.calculator mut&.show(u) }
+            1 do { this*.signal mut&.show(u) }
+            2 do { this*.line mut&.show(u) }
+            3 do { this*.waves mut&.show(u) }
+            else { this*.attractor mut&.show(u) }
+        }
+    });
+};
+
+// ---------------------------------------------------------------- a long line
+
+Signal := struct { values: *mut []f32 = std.mem.empty(f32), view: plot_ui.View = .{ } };
+
+Signal.show := proc(this: *mut Self, u: *mut ui.Ui) {
+    if this*.values.len == 0 {
+        this*.values = std.heap.allocator.alloc(f32, 2_000_000).ok orelse return;
+        random := std.random.Xoshiro256.new(7);
+        r := random mut&.random();
+        level: f32 = 0.0;
+        for v: in this*.values, i: usize in 0.. {
+            t := f64.from(i) / 1000.0;
+            level = level * 0.9995 + r.float(f32) - 0.5;
+            v* = level * 0.05 + f32.from(math.sin(t * 0.02) + 0.3 * math.sin(t * 6.0));
+        }
+        // three values that a picture of every hundredth would miss
+        for at: in [400_123, 1_234_567, 1_700_001]& { this*.values[usize.from(at*)]* += 4.0 }
+    }
+    _ = plot_ui.view(u, "signal"&, this*.view mut&, BOX, proc(p:) {
+        p.title("Two million values, a thousand a second");
+        p.subtitle("Turn the wheel over one of the three peaks: each is a single value");
+        p.x("seconds");
+        p.y("volts");
+        p.line(plot.every(0.001), this*.values, "signal");
+    });
+};
+
+// ---------------------------------------------------------------- points to drag
+
+Fit := struct {
+    at: [6][2]f64 = [[1.0, 1.4], [2.0, 2.6], [3.5, 2.4], [5.0, 4.4], [6.5, 4.2], [8.0, 6.0]],
+    view: plot_ui.View = .{ .x = .{ .from = 0.0, .to = 9.0 }, .y = .{ .from = 0.0, .to = 8.0 } },
+};
+
+Fit.show := proc(this: *mut Self, u: *mut ui.Ui) {
+    _ = plot_ui.view(u, "fit"&, this*.view mut&, BOX, proc(p:) {
+        for q: in this*.at mut& { p.handle(q, "measured (drag them)") }
+        // the line with the least squares
+        (sx:, sy:, sxx:, sxy:) = (f64.from(0.0), f64.from(0.0), f64.from(0.0), f64.from(0.0));
+        for q: in this*.at& {
+            sx += q*[0];
+            sy += q*[1];
+            sxx += q*[0] * q*[0];
+            sxy += q*[0] * q*[1];
+        }
+        n := f64.from(this*.at.len);
+        slope := (n * sxy - sx * sy) / (n * sxx - sx * sx);
+        start := (sy - slope * sx) / n;
+        p.title(f"y = {slope#.2} x + {start#.2}");
+        p.curve(proc(x:) -> { return start + slope * x }, "the line nearest to them");
+        for q: in this*.at& { p.line([q*[0], q*[0]]&, [q*[1], start + slope * q*[0]]&, "what is left", .{ .dashed = true, .width = 1.5 }) }
+    });
+};
+
+// ---------------------------------------------------------------- a moving plot
+
+Waves := struct { view: plot_ui.View = .{ .x = .{ .from = 0.0, .to = 40.0 }, .y = .{ .from = -2.2, .to = 2.2 } } };
+
+Waves.show := proc(this: *mut Self, u: *mut ui.Ui) {
+    _ = plot_ui.view(u, "waves"&, this*.view mut&, BOX, proc(p:) {
+        t := p.seconds() * 2.0;
+        p.title("Two waves of nearly the same length");
+        p.curve(proc(x:) -> { return math.sin(x - t) }, "one", .{ .opacity = 0.35 });
+        p.curve(proc(x:) -> { return math.sin(1.15 * x - 1.25 * t) }, "the other", .{ .opacity = 0.35 });
+        p.curve(proc(x:) -> { return math.sin(x - t) + math.sin(1.15 * x - 1.25 * t) }, "both");
+    });
+};
+
+// ---------------------------------------------------------------- a crowd of points
+
+COUNT := 250_000;
+
+Attractor := struct {
+    a: f32 = -1.4,
+    b: f32 = 1.6,
+    c: f32 = 1.0,
+    d: f32 = 0.7,
+    x: *mut []f32 = std.mem.empty(f32),
+    y: *mut []f32 = std.mem.empty(f32),
+    made: [4]f32 = [0.0, 0.0, 0.0, 0.0],
+    view: plot_ui.View = .{ },
+};
+
+Attractor.make := proc(this: *mut Self) {
+    now := [this*.a, this*.b, this*.c, this*.d];
+    if this*.x.len > 0 and now == this*.made { return }
+    this*.made = now;
+    if this*.x.len == 0 {
+        this*.x = std.heap.allocator.alloc(f32, COUNT).ok orelse return;
+        this*.y = std.heap.allocator.alloc(f32, COUNT).ok orelse return;
+    }
+    (x:, y:) = (f32.from(0.1), f32.from(0.1));
+    for p: in this*.x, q: in this*.y {
+        (x, y) = (math.sin(this*.a * y) + this*.c * math.cos(this*.a * x), math.sin(this*.b * x) + this*.d * math.cos(this*.b * y));
+        p* = x;
+        q* = y;
+    }
+};
+
+Attractor.show := proc(this: *mut Self, u: *mut ui.Ui) {
+    u.row(.{ .width = .grow, .gap = 12.0, .padding = ui.Insets.all(12.0) }, proc() {
+        for (name:, value:) in [("a"&, this*.a mut&), ("b"&, this*.b mut&), ("c"&, this*.c mut&), ("d"&, this*.d mut&)], i: usize in 0.. {
+            if i >= 2 and u*.size[0] < 620.0 { break }
+            u.label(name*);
+            _ = u.slider(name, value, -2.0, 2.0);
+        }
+    });
+    this.make();
+    _ = plot_ui.view(u, "attractor"&, this*.view mut&, BOX, proc(p:) {
+        p.same_scale();
+        p.points(this*.x, this*.y);
+    });
+};
+
+main := proc() -> Result(ui.MediaError) {
+    static live: Live = .{ };
+    calculator.start(live.calculator mut&);
+    return ui.run(.{ .title = "plot"&, .size = [1100, 700] }, live mut&, Live.show);
+};

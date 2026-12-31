@@ -1,0 +1,5 @@
+# LF everywhere, so checkouts on Windows match
+* text=auto eol=lf
+
+*.ttf binary
+*.png binary

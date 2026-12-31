@@ -1,0 +1,44 @@
+// How long plots of much data take, from the numbers in memory to the file:
+//
+//     nox run -O fast bench/speed.nox
+//
+// bench/speed.py makes the same ones with matplotlib.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+plot := import("../plot.nox");
+
+time := proc(name: *str, make: proc() -> Result(plot.Error)) {
+    s := std.Stream.blocking();
+    best := f64.inf;
+    for _ in 0..5 {
+        from := s.now(.monotonic);
+        if make().err => e: { std.panic(f"no plot: {e.describe()}") }
+        best = math.min(best, f64.from(s.now(.monotonic) - from) / 1.0e6);
+    }
+    std.debug.print(f"{name}: {best#.1} ms\n");
+};
+
+main := proc() -> Result(std.Error) {
+    a := std.heap.allocator;
+    N := 10_000_000;
+    x := try a.alloc(f64, N);
+    y := try a.alloc(f64, N);
+    random := std.random.Xoshiro256.new(7);
+    r := random mut&.random();
+    level: f64 = 0.0;
+    for u: in x, v: in y, i: usize in 0.. {
+        level += r.float(f64) - 0.5;
+        u* = f64.from(i);
+        v* = level;
+    }
+    noise := try a.alloc(f64, N);
+    for v: in noise { v* = r.float(f64) + r.float(f64) + r.float(f64) }
+    small := x[0..100];
+    time("a line of 100 values, png"&, proc() -> { return plot.save("/tmp/b1.png"&, .{ }, proc(p:) { p.line(small, y[0..100], "line") }) });
+    time("a line of 100 values, svg"&, proc() -> { return plot.save("/tmp/b1.svg"&, .{ }, proc(p:) { p.line(small, y[0..100], "line") }) });
+    time("a line of 10 million, png"&, proc() -> { return plot.save("/tmp/b2.png"&, .{ }, proc(p:) { p.line(x, y, "line") }) });
+    time("10 million points, png"&, proc() -> { return plot.save("/tmp/b3.png"&, .{ }, proc(p:) { p.points(noise, y, "points") }) });
+    time("histogram of 10 million, png"&, proc() -> { return plot.save("/tmp/b4.png"&, .{ }, proc(p:) { p.histogram(noise, "counted") }) });
+    return .ok;
+};

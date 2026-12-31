@@ -1,0 +1,170 @@
+// What a plot is made of once everything has its place: lines, areas,
+// markers, texts and pictures in the picture's own points, y down. The
+// outputs (svg.nox, raster.nox, widget.nox) each draw this one list, so a
+// plot looks the same in a file, a picture and a window.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+color := import("color.nox");
+Color := color.Color;
+
+export {
+    Scene,
+    Cmd,
+    Rect,
+    Anchor,
+    Shape,
+    Side,
+    Text,
+    BREAK,
+    is_break,
+    dashed,
+    corners,
+}
+
+Rect := struct { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 };
+
+Rect.has := proc(self: Self, p: [2]f32) -> bool {
+    return p[0] >= self.x and p[0] <= self.x + self.w and p[1] >= self.y and p[1] <= self.y + self.h;
+};
+
+Anchor := union { start:, middle:, end: };
+// What a marker looks like.
+Shape := union { circle:, square:, triangle:, diamond:, cross: };
+
+// Which side of a box is rounded: the end of a bar, never its foot.
+Side := union { none:, all:, top:, bottom:, left:, right: };
+
+Text := struct {
+    at: [2]f32,              // on the baseline
+    text: *str,
+    size: f32,
+    color: Color,
+    bold: bool = false,
+    anchor: Anchor = .start,
+};
+
+// Between two points of a line (or two outlines of an area): there is nothing.
+BREAK := [f32.nan, f32.nan];
+
+is_break := proc(p: [2]f32) -> bool { return p[0] != p[0] };
+
+// `first` and `count` say which of the scene's points it has.
+Cmd := union {
+    lines: struct { first: usize, count: usize, color: Color, width: f32, dash: f32 = 0.0 },     // with round joints
+    area: struct { first: usize, count: usize, color: Color },                                   // closed outlines
+    marks: struct { first: usize, count: usize, color: Color, radius: f32, shape: Shape, ring: Color, ring_width: f32 },
+    rule: struct { a: [2]f32, b: [2]f32, color: Color, width: f32 },                             // straight along an axis, sharp
+    box: struct { at: Rect, color: Color, radius: f32 = 0.0, round: Side = .none },
+    picture: struct { at: Rect, width: usize, height: usize, pixels: *mut []Color, smooth: bool },
+    text: Text,
+    clip: ?Rect,                                                                                 // for all that follows (null: everywhere)
+};
+
+Scene := struct {
+    a: Allocator,                    // (an arena: nothing is freed one by one)
+    size: [2]f32,
+    paper: Color,
+    title: *str = ""&,               // for those who can't see it
+    points: List([2]f32) = .{ },
+    cmds: List(Cmd) = .{ },
+};
+
+Scene.add := proc(this: *mut Self, c: Cmd) -> Result(AllocError) { return this*.cmds mut&.append(this*.a, c) };
+
+Scene.point := proc(this: *mut Self, x: f32, y: f32) -> Result(AllocError) { return this*.points mut&.append(this*.a, [x, y]) };
+
+// How much of what is drawn lies in a box: a text there would cover it.
+Scene.covered := proc(this: *Self, box: Rect) -> f32 {
+    sum: f32 = 0.0;
+    apart := proc(b: Rect, x0: f32, x1: f32, y0: f32, y1: f32) -> bool {
+        return x1 < b.x or x0 > b.x + b.w or y1 < b.y or y0 > b.y + b.h;
+    };
+    for c: in this*.cmds.elems {
+        switch c* {
+            .lines => l: do {
+                points := this*.points.elems[l.first..l.first + l.count];
+                for i: in 1..points.len {
+                    (a:, b:) = (points[i - 1]*, points[i]*);
+                    if !(apart(box, math.min(a[0], b[0]), math.max(a[0], b[0]), math.min(a[1], b[1]), math.max(a[1], b[1]))) and crosses(box, a, b) { sum += 1.0 }
+                }
+            }
+            .marks => m: do {
+                for p: in this*.points.elems[m.first..m.first + m.count] {
+                    if !apart(box, p*[0] - m.radius, p*[0] + m.radius, p*[1] - m.radius, p*[1] + m.radius) { sum += 2.0 }
+                }
+            }
+            .box => b: do {
+                if !apart(box, b.at.x, b.at.x + b.at.w, b.at.y, b.at.y + b.at.h) { sum += 3.0 }
+            }
+            .text => t: do {
+                // (about as wide as it is)
+                w := f32.from(t.text.len) * t.size * 0.55;
+                x := t.at[0] - (0.0 if t.anchor == .start else w if t.anchor == .end else w * 0.5);
+                if !apart(box, x, x + w, t.at[1] - t.size * 0.8, t.at[1]) { sum += 20.0 }
+            }
+            else { }
+        }
+    }
+    return sum;
+};
+
+// Whether a line goes through a box: not all corners are on one side of it.
+crosses := proc(r: Rect, a: [2]f32, b: [2]f32) -> bool {
+    (dx:, dy:) = (b[0] - a[0], b[1] - a[1]);
+    side := proc(x: f32, y: f32) -> bool { return dx * (y - a[1]) - dy * (x - a[0]) > 0.0 };
+    first := side(r.x, r.y);
+    return side(r.x + r.w, r.y) != first or side(r.x, r.y + r.h) != first or side(r.x + r.w, r.y + r.h) != first;
+};
+
+// A line's pieces, `dash` long and as far apart, handed to `each` one by one.
+dashed := proc(points: *[][2]f32, dash: f32, each: proc(a: [2]f32, b: [2]f32)) {
+    along: f32 = 0.0;                // how far since the last dash began
+    for i: in 1..points.len {
+        (a:, b:) = (points[i - 1]*, points[i]*);
+        if is_break(a) or is_break(b) {
+            along = 0.0;
+            continue;
+        }
+        (dx:, dy:) = (b[0] - a[0], b[1] - a[1]);
+        length := math.sqrt(dx * dx + dy * dy);
+        if !(length > 0.0) or length / dash > 10000.0 { continue }
+        at: f32 = 0.0;
+        while at < length {
+            on := along < dash;
+            next := math.min(length, at + ((dash if on else dash * 2.0) - along));
+            if on { each([a[0] + dx * at / length, a[1] + dy * at / length], [a[0] + dx * next / length, a[1] + dy * next / length]) }
+            along += next - at;
+            if along >= dash * 2.0 - 1.0e-3 { along = 0.0 }
+            // (a step always goes on, whatever the rounding)
+            at = math.max(next, at + 1.0e-3);
+        }
+    }
+};
+
+// The outline of a box, its corners rounded where they are.
+corners := proc(b: Rect, radius: f32, round: Side, out: *mut [28][2]f32) -> usize {
+    r := math.max(0.0, math.min(radius, math.min(b.w, b.h) * (0.5 if round == .all else 1.0)));
+    (left:, top:, right:, bottom:) = (b.x, b.y, b.x + b.w, b.y + b.h);
+    n: usize = 0;
+    all := round == .all;
+    turns := [all or round == .top or round == .left, all or round == .top or round == .right, all or round == .bottom or round == .right, all or round == .bottom or round == .left];
+    places := [[left, top], [right, top], [right, bottom], [left, bottom]];
+    inward: [4][2]f32 = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]];
+    if (round == .top or round == .bottom) { r = math.min(r, b.w * 0.5) }
+    if (round == .left or round == .right) { r = math.min(r, b.h * 0.5) }
+    for c: in places&, i: usize in 0.. {
+        if !turns[i] or r <= 0.0 {
+            out*[n] = c*;
+            n += 1;
+            continue;
+        }
+        (cx:, cy:) = (c*[0] + inward[i][0] * r, c*[1] + inward[i][1] * r);
+        for k: usize in 0..7 {
+            angle := f32.from(math.pi) * (1.0 + f32.from(i) * 0.5 + f32.from(k) / 12.0);
+            out*[n] = [cx + math.cos(angle) * r, cy + math.sin(angle) * r];
+            n += 1;
+        }
+    }
+    return n;
+};

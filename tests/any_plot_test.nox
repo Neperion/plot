@@ -1,0 +1,212 @@
+// Plots put together by chance: whatever a program shows, every mark has a
+// place, every text is within the picture, and the ticks' labels don't touch.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+testing := std.testing;
+plot := import("../plot.nox");
+scene := import("../plot/scene.nox");
+show := import("drawn.nox");
+
+NAMES := ["Lisbon"&, "a"&, "somewhat longer than others"&, "Ōsaka"&, ""&, "a"&, "x²"&, "the last one"&];
+
+// What the bytes of an input say, one after the other (0 when there are no more).
+Choices := struct { bytes: *[]u8, at: usize = 0 };
+
+Choices.next := proc(this: *mut Self) -> u8 {
+    if this*.at >= this*.bytes.len { return 0 }
+    this*.at += 1;
+    return this*.bytes[this*.at - 1]*;
+};
+
+Choices.of := proc(this: *mut Self, n: u8) -> u8 { return this.next() % n };
+
+Choices.yes := proc(this: *mut Self) -> bool { return this.next() % 2 == 1 };
+
+// A number of any size, now and then one that is none.
+Choices.number := proc(this: *mut Self) -> f64 {
+    (a:, b:) = (this.next(), this.next());
+    v := f64.from(a) - 128.0 + f64.from(b) / 256.0;
+    switch this.of(12) {
+        0 do { return 0.0 }
+        1 do { return f64.nan }
+        2 do { return v * 1.0e12 }
+        3 do { return v * 1.0e-12 }
+        4 do { return math.round(v) }
+        5 do { return f64.inf }
+        6 do { return v * 1.0e305 }
+        else { return v }
+    }
+};
+
+COUNT := 40;
+
+Data := struct {
+    all: [6][COUNT]f64,
+    n: usize,
+    width: f32,
+    height: f32,
+    scale: f32,
+    marks: usize,
+    parts: usize,
+};
+
+mark := proc(p: *mut plot.Plot, d: *Data, c: *mut Choices) {
+    n := d*.n;
+    x := d*.all[c.of(6)][0..n]&;
+    y := d*.all[c.of(6)][0..n]&;
+    z := d*.all[c.of(6)][0..n]&;
+    name := NAMES[c.of(8)];
+    switch c.of(14) {
+        0 do { p.line(x, y, f"{name}", .{ .dashed = c.yes(), .steps = c.yes() }) }
+        1 do { p.points(x, y, f"{name}") }
+        2 do { p.points(x, y, f"{name}", .{ .color_by = z, .label = "z"&, .map = .diverging }) }
+        3 do { p.bars(x, y, f"{name}", .{ .stacked = c.yes(), .across = false, .values = c.yes() }) }
+        4 do { p.bars(NAMES[0..math.min(n, 8)]&, y[0..math.min(n, 8)], f"{name}", .{ .values = c.yes() }) }
+        5 do { p.histogram(y, f"{name}", .{ .share = c.yes() }) }
+        6 do { p.area(plot.every(1.0), y, f"{name}") }
+        7 do { p.band(plot.every(1.0), y, z, f"{name}") }
+        8 do { p.errors(x, y, z, f"{name}") }
+        9 do { p.heatmap(y, math.max(n, 1), f"{name}") }
+        10 do { p.horizontal(y[0]* if n > 0 else 0.0, f"{name}") }
+        11 do { p.vertical(y[0]* if n > 0 else 0.0, f"{name}") }
+        12 do { p.note(1.0, y[0]* if n > 0 else 0.0, f"{name}") }
+        else { p.curve(proc(v:) -> { return math.sin(v) / v }, f"{name}") }
+    }
+};
+
+one := proc(p: *mut plot.Plot, d: *Data, c: *mut Choices) {
+    if c.yes() { p.title("A title that is rather long and may need a second line") }
+    if c.yes() { p.subtitle("and what is said below it") }
+    if c.yes() { p.x("time (s)", .{ .scale = .log if c.of(4) == 0 else .linear, .reversed = c.yes(), .zero = c.yes() }) }
+    if c.yes() { p.y("height (m)", .{ .scale = .log if c.of(4) == 0 else .linear, .ticks = .pi if c.of(6) == 0 else .numbers }) }
+    switch c.of(6) {
+        0 do { p.legend(.right) }
+        1 do { p.legend(.ends) }
+        2 do { p.legend(.none) }
+        else { }
+    }
+    if c.of(5) == 0 { p.same_scale() }
+    for _ in 0..d*.marks { mark(p, d, c) }
+};
+
+placed := proc(what: *str, points: *[][2]f32) -> Result(std.Error) {
+    for q: in points {
+        if scene.is_break(q*) or math.fabs(q*[0]) < 1.0e6 and math.fabs(q*[1]) < 1.0e6 { continue }
+        std.io.eprintln(f"{what} goes to {q*[0]}, {q*[1]}");
+        return testing.fail();
+    }
+    return .ok;
+};
+
+// Whether a place is among the marks of one of the plots.
+marks_at := proc(d: show.Drawn, at: [2]f32) -> bool {
+    root := d.job*.fig.root?;
+    inside := proc(r: scene.Rect) -> bool { return at[0] >= r.x - 200.0 and at[0] <= r.x + r.w and at[1] >= r.y - 6.0 and at[1] <= r.y + r.h + 17.0 };
+    for q: in root*.parts.elems {
+        if inside(q**.plane) { return true }
+    }
+    return root*.parts.elems.len == 0 and inside(root*.plane);
+};
+
+// Checks what was drawn.
+right := proc(d: show.Drawn, input: *Data) -> Result(std.Error) {
+    fonts := d.job*.fonts&;
+    measure := fonts.measure();
+    (w:, h:) = (input*.width, input*.height);
+    // (in a picture too small for words there is no place for them)
+    small := w < 300.0 or h < 200.0;
+    tiny := proc(p: *plot.Plot) -> bool { return p*.cell.w < 260.0 or p*.cell.h < 180.0 or p*.plane.w < 40.0 or p*.plane.h < 40.0 };
+    root := d.job*.fig.root?;
+    for q: in root*.parts.elems { small = small or tiny(q*) }
+    if root*.parts.elems.len == 0 { small = small or tiny(root) }
+    for c: in d.cmds(), i: usize in 0.. {
+        if c*.lines => l: { try placed("a line"&, d.points(l.first, l.count)) }
+        if c*.area => l: { try placed("an area"&, d.points(l.first, l.count)) }
+        if c*.marks => l: { try placed("marks"&, d.points(l.first, l.count)) }
+        if c*.box => b: {
+            try placed("a box"&, [[b.at.x, b.at.y], [b.at.x + b.at.w, b.at.y + b.at.h]]&);
+            if !(b.at.w >= 0.0 and b.at.h >= 0.0) {
+                std.io.eprintln(f"a box is {b.at.w} wide and {b.at.h} high");
+                return testing.fail();
+            }
+        }
+        if c*.text => t: {
+            wide := measure.width*(measure.ctx, t.text, t.size, t.bold);
+            x := t.at[0] - (0.0 if t.anchor == .start else wide if t.anchor == .end else wide * 0.5);
+            if !small and (x < -1.0 or x + wide > w + 1.0 or t.at[1] < 0.0 or t.at[1] > h + 1.0) {
+                std.io.eprintln(f"\"{t.text}\" from {x} to {x + wide} at {t.at[1]}, in {w} x {h}");
+                return testing.fail();
+            }
+            // two words above or below the marks don't touch
+            if small or marks_at(d, t.at) { continue }
+            for before: in d.cmds()[0..i] {
+                if before*.text => o: and o.at[1] == t.at[1] and !marks_at(d, o.at) {
+                    size := measure.width*(measure.ctx, o.text, o.size, o.bold);
+                    from := o.at[0] - (0.0 if o.anchor == .start else size if o.anchor == .end else size * 0.5);
+                    if x < from + size and from < x + wide {
+                        std.io.eprintln(f"\"{o.text}\" and \"{t.text}\" are on each other at {o.at[0]} and {t.at[0]}, {t.at[1]} in {w} x {h}");
+                        return testing.fail();
+                    }
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+any_plot := proc(input: *[]u8) -> Result(std.Error) {
+    c := Choices{ .bytes = input };
+    d: Data = undefined;
+    d.n = usize.from(c mut&.next()) % (COUNT + 1);
+    d.marks = usize.from(c mut&.of(5));
+    d.parts = usize.from(c mut&.of(4));
+    d.width = 40.0 + f32.from(c mut&.next()) * 4.0;
+    d.height = 30.0 + f32.from(c mut&.next()) * 3.0;
+    d.scale = [0.3, 0.5, 1.0, 1.5][c mut&.of(4)];
+    for i: in 0..6 {
+        for k: in 0..COUNT { d.all[i][k] = c mut&.number() }
+    }
+    for v: in d.all[0] mut&, i: usize in 0.. { v* = f64.from(i) }
+    std.sort.sort(d.all[1] mut&[..]);
+    start := c.at;
+    made := show.drawn(.{ .size = [d.width, d.height], .scale = d.scale }, proc(p:) {
+        // (each round says the same)
+        k := Choices{ .bytes = input, .at = start };
+        if d.parts < 2 {
+            one(p, d&, k mut&);
+            return;
+        }
+        p.title("Several");
+        p.grid(.{ .columns = 2, .same_x = k mut&.yes(), .same_y = k mut&.yes() });
+        for _ in 0..d.parts { p.plot(proc(q:) { one(q, d&, k mut&) }) }
+    });
+    if made.err => e: {
+        if e == .out_of_memory { return .{ .err = .{ .alloc = .out_of_memory } } }
+        std.io.eprintln(f"{e.describe()}");
+        return testing.fail();
+    }
+    defer made.ok.drop();
+    try right(made.ok, d&);
+    o := plot.Options{ .scale = d.scale, .allocator = testing.allocator };
+    pic := made.ok.job.picture(o&).ok orelse return testing.fail();
+    pic mut&.drop(testing.allocator);
+    return .ok;
+};
+
+test_any_plot := proc() -> Result(std.Error) {
+    random := std.random.Xoshiro256.new(5);
+    r := random mut&.random();
+    input: [1024]u8 = undefined;
+    for round: usize in 0..400 {
+        r.bytes(input mut&);
+        done := any_plot(input&);
+        if done.err => e: {
+            std.io.eprintln(f"(plot {round})");
+            return .{ .err = e };
+        }
+    }
+    return .ok;
+};
+
+test_fuzz := proc() -> Result(std.Error) { return testing.fuzz(any_plot, .{ .name = "any_plot"&, .max_len = 1024 }) };

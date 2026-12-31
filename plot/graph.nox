@@ -1,0 +1,511 @@
+// The picture of a formula: `p.formula(f&, "wave")`, whatever kind it is.
+//
+// A curve y of x is asked for where it is needed (curve.nox); one that is
+// given by an equation of both, and the region of an inequality, are looked
+// for in squares of 16 by 16 cells: the formula says which squares they can't
+// be in, the others are worked out 64 places at a time on every core, and
+// where the sign changes the line is found by halving. A change of sign that
+// doesn't come nearer to 0 is a pole and no line.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+formulas := import("formula.nox");
+machines := import("machine.nox");
+figure := import("figure.nox");
+marks := import("marks.nox");
+curves := import("curve.nox");
+pens := import("pen.nox");
+scene := import("scene.nox");
+color := import("color.nox");
+Formula := formulas.Formula;
+Machine := machines.Machine;
+Range := machines.Range;
+Plot := figure.Plot;
+Note := figure.Note;
+Pen := pens.Pen;
+LANES := machines.LANES;
+
+export { FormulaLook }
+
+// How a formula looks.
+FormulaLook := struct {
+    color: ?color.Color = null,
+    width: ?f32 = null,
+    dashed: bool = false,
+    opacity: f32 = 1.0,
+    fill: f32 = 0.18,                // how much of its colour a region has
+};
+
+// Draws a formula: a curve, an equation of x and y, a region, a curve of an
+// angle or of t, or a point. A value or a definition has no picture.
+Plot.formula := proc(this: *mut Self, f: *Formula, name: Format = "", look: FormulaLook = .{ }) {
+    if f*.kind == .number or f*.kind == .definition { return }
+    fig := this*.fig;
+    region := f*.kind == .region;
+    swatch: figure.Swatch = .{ .dot = .circle } if f*.kind == .point else .box if region else .dash if look.dashed else .line;
+    m := this.mark(name, look.color, swatch)? orelse return;
+    this*.has_curves = true;
+    machine := fig.got(Machine.new(fig*.a, f))? orelse return;
+    switch f*.kind {
+        .y_of_x do { this.formula_curve(m, machine mut&, f*.root, look, false) }
+        .x_of_y do { this.formula_curve(m, machine mut&, f*.root, look, true) }
+        .polar, .parametric do { this.formula_path(m, machine mut&, f, look) }
+        .point do { this.formula_point(m, machine mut&, f, look) }
+        .implicit do {
+            if fig*.stage == .draw { this.formula_plane(m, f, look, false, look.dashed) }
+        }
+        .region => strict: do {
+            if fig*.stage == .draw { this.formula_plane(m, f, look, true, strict or look.dashed) }
+        }
+        .number, .definition do { }
+    }
+};
+
+line_look := proc(look: FormulaLook) -> marks.LineLook {
+    return .{ .color = look.color, .width = look.width, .dashed = look.dashed, .opacity = look.opacity };
+};
+
+// ---------------------------------------------------------------- y of x, x of y
+
+// (For `formula`.) `y = ...` and, turned, `x = ...`.
+Plot.formula_curve := proc(this: *mut Self, m: *mut Note, machine: *mut Machine, root: u32, look: FormulaLook, turned: bool) {
+    fig := this*.fig;
+    along := this*.sy if turned else this*.sx;
+    if fig*.stage == .measure { return }
+    if fig*.stage == .sample {
+        h := this.heights(along)? orelse return;
+        while h&.next()? => v: { h mut&.give(machine.at(v, v, root)) }
+        this.end_heights(h mut&, this*.ax mut& if turned else this*.ay mut&);
+        return;
+    }
+    s := this.sampler(line_look(look));
+    if turned { s = curves.Sampler.new(s.pen, this*.sy, this*.sx, fig*.resolution) }
+    s.turned = turned;
+    s.exact = machine;
+    s.root = root;
+    while s mut&.next()? => v: { s mut&.give(machine.at(v, v, root)) }
+    this.end_curve(m, s mut&, line_look(look));
+    if fig*.pointer? => p: {
+        if this*.plane.has(p) {
+            v := along&.value(f64.from(p[1] if turned else p[0]));
+            w := machine.at(v, v, root);
+            if turned { this.hover(m*.name, this.color_of(m, look.color), w, v) } else { this.hover(m*.name, this.color_of(m, look.color), v, w) }
+        }
+    }
+};
+
+// ---------------------------------------------------------------- a point
+
+// (For `formula`.) `(1, 2)`.
+Plot.formula_point := proc(this: *mut Self, m: *mut Note, machine: *mut Machine, f: *Formula, look: FormulaLook) {
+    fig := this*.fig;
+    x := machine.at(0.0, 0.0, f*.root);
+    y := machine.value(f*.second);
+    if x - x != 0.0 or y - y != 0.0 { return }
+    if fig*.stage != .draw {
+        this*.ax.data mut&.add(x);
+        this*.ay.data mut&.add(y);
+        this*.ax.room = true;
+        this*.ay.room = true;
+        return;
+    }
+    p := this.at(x, y);
+    at: [2]f32 = [f32.from(p[0]), f32.from(p[1])];
+    if !this*.plane.has(at) { return }
+    first := fig*.s.points.elems.len;
+    fig.keep(fig*.s mut&.point(at[0], at[1]));
+    this.draw_dots(first, 1, this.color_of(m, look.color, look.opacity), fig*.theme.marker, .circle, 1.5);
+};
+
+// ---------------------------------------------------------------- curves of an angle or of t
+
+Step := struct { t: f64, x: f64, y: f64 };
+
+Path := struct { plot: *Plot, machine: *mut Machine, f: *Formula, polar: bool };
+
+// (x, y) in numbers
+Path.at := proc(this: *Self, t: f64) -> (f64, f64) {
+    a := this*.machine.at(t, t, this*.f*.root);
+    if this*.polar { return (a * math.cos(t), a * math.sin(t)) }
+    return (a, this*.machine.value(this*.f*.second));
+};
+
+// and in the picture's points
+Path.step := proc(this: *Self, t: f64) -> Step {
+    (x:, y:) = this.at(t);
+    p := this*.plot.at(x, y);
+    return .{ .t = t, .x = p[0], .y = p[1] };
+};
+
+// How far the angle goes until the curve is closed: `cos(θ/2)` needs two
+// turns, a spiral never is (six are shown).
+turns := proc(machine: *mut Machine, root: u32) -> f64 {
+    for k: usize in 1..=24 {
+        same := true;
+        for i: usize in 0..9 {
+            t := 0.1234 + 0.77 * f64.from(i);
+            (a:, b:) = (machine.at(t, t, root), machine.at(t + f64.from(k) * 2.0 * math.pi, 0.0, root));
+            // (also closed when both are nowhere)
+            if a == a or b == b { same = same and math.fabs(a - b) <= 1.0e-9 * math.max(1.0, math.fabs(a)) }
+        }
+        if same { return f64.from(k) }
+    }
+    return 6.0;
+};
+
+STEPS := 720;                        // that are always taken
+MOST := 200000;                      // in all
+
+// (For `formula`.) A curve of t or θ.
+Plot.formula_path := proc(this: *mut Self, m: *mut Note, machine: *mut Machine, f: *Formula, look: FormulaLook) {
+    fig := this*.fig;
+    path := Path{ .plot = this, .machine = machine, .f = f, .polar = f*.kind == .polar };
+    (from:, to:) = (f*.from, f*.to);
+    count: usize = STEPS;
+    if path.polar {
+        n := turns(machine, f*.root);
+        to = from + n * 2.0 * math.pi;
+        count *= usize.from(math.min(n, 12.0));
+    }
+    step := (to - from) / f64.from(count);
+    if !(step != 0.0) or step - step != 0.0 { return }
+    if fig*.stage != .draw {
+        if fig*.stage == .sample { return }
+        xs := fig.got(fig*.a.alloc(f64, count))? orelse return;
+        ys := fig.got(fig*.a.alloc(f64, count))? orelse return;
+        for i: in 0..count {
+            (x:, y:) = path&.at(from + step * f64.from(i));
+            xs[i]* = x;
+            ys[i]* = y;
+        }
+        this*.ax.data mut&.join(curves.robust(xs));
+        this*.ay.data mut&.join(curves.robust(ys));
+        this*.ax.room = true;
+        this*.ay.room = true;
+        return;
+    }
+    pen := Pen.new(fig*.s mut&, this*.plane, (look.width? orelse fig*.theme.line) + 2.0);
+    left := path&.step(from);
+    pen mut&.to(left.x, left.y);
+    stack: [32]Step = undefined;
+    depths: [32]u32 = undefined;
+    spent: usize = 0;
+    for i: in 1..=count {
+        stack[0] = path&.step(from + step * f64.from(i));
+        depths[0] = 0;
+        n: usize = 1;
+        while n > 0 {
+            right := stack[n - 1];
+            depth := depths[n - 1];
+            if n < 32 and depth < 24 and spent < MOST and this.may_be_seen(left, right) {
+                middle := path&.step((left.t + right.t) * 0.5);
+                spent += 1;
+                if bends(left, middle, right) {
+                    depths[n - 1] = depth + 1;
+                    stack[n] = middle;
+                    depths[n] = depth + 1;
+                    n += 1;
+                    continue;
+                }
+            }
+            if depth >= 20 and math.hypot(right.x - left.x, right.y - left.y) > 3.0 and !this.path_joins(path&, left.t, right.t) { pen mut&.lift() }
+            pen mut&.to(right.x, right.y);
+            left = right;
+            n -= 1;
+        }
+    }
+    this.ink(pen mut&, this.color_of(m, look.color, look.opacity), look.width? orelse fig*.theme.line, look.dashed);
+};
+
+// (For `formula`.) Whether a curve goes from one t to another without a jump.
+Plot.path_joins := proc(_: *Self, path: *Path, a: f64, b: f64) -> bool {
+    along := Range{ .low = math.min(a, b), .high = math.max(a, b) };
+    first := path*.machine.over(along, along, path*.f*.root).smooth;
+    return first and (path*.polar or path*.machine.over(along, along, path*.f*.second).smooth);
+};
+
+// (For `formula`.) Whether a piece of such a curve can be in the picture.
+Plot.may_be_seen := proc(this: *Self, a: Step, b: Step) -> bool {
+    p := this*.plane;
+    (left:, top:, right:, bottom:) = (f64.from(p.x), f64.from(p.y), f64.from(p.x + p.w), f64.from(p.y + p.h));
+    // (a place that isn't defined: its edge may be here)
+    return !(a.x < left and b.x < left or a.x > right and b.x > right or a.y < top and b.y < top or a.y > bottom and b.y > bottom);
+};
+
+// Whether two straight pieces would be seen as such, or are too long to know.
+bends := proc(a: Step, m: Step, b: Step) -> bool {
+    (dx:, dy:) = (b.x - a.x, b.y - a.y);
+    defined := (a.x + a.y) - (a.x + a.y) == 0.0;
+    if defined != ((b.x + b.y) - (b.x + b.y) == 0.0) { return math.fabs(b.t - a.t) > 1.0e-7 * math.max(1.0, math.fabs(a.t)) }
+    if !defined { return false }
+    length := math.hypot(dx, dy);
+    if length > 12.0 { return true }
+    off := math.fabs((m.x - a.x) * dy - (m.y - a.y) * dx) / math.max(length, 1.0e-3);
+    return !(off <= 0.15) or math.hypot(m.x - a.x, m.y - a.y) > 12.0;
+};
+
+// ---------------------------------------------------------------- equations and regions
+
+SIDE := 16;                          // cells of a square
+EDGE := SIDE + 1;                   // corners along one
+CORNERS := EDGE * EDGE;
+CELL := 1.5;                         // the size of one, in points
+
+// What is known of a square.
+Known := union { mixed:, inside:, outside: };
+
+// The plane in cells, with the formula's value at each corner.
+Field := struct {
+    plot: *Plot,
+    root: u32,
+    columns: usize,                  // cells
+    rows: usize,
+    across: usize,                   // squares
+    down: usize,
+    step_x: f64,
+    step_y: f64,
+    values: *mut []f64,              // CORNERS for each square
+    known: *mut []Known,
+    machines: *mut []Machine,
+    part: usize,
+    region: bool,
+};
+
+Field.x := proc(this: *Self, i: f64) -> f64 { return this*.plot*.sx&.value(f64.from(this*.plot*.plane.x) + this*.step_x * i) };
+Field.y := proc(this: *Self, j: f64) -> f64 { return this*.plot*.sy&.value(f64.from(this*.plot*.plane.y) + this*.step_y * j) };
+
+// The value at a corner of the cell (i, j).
+Field.value := proc(this: *Self, i: usize, j: usize, right: usize, below: usize) -> f64 {
+    square := j / SIDE * this*.across + i / SIDE;
+    return this*.values[square * CORNERS + (j % SIDE + below) * EDGE + i % SIDE + right]*;
+};
+
+fill_field := proc(from: usize, to: usize, field: *Field) {
+    machine := field*.machines[from / field*.part];
+    for square: in from..to { field.fill(machine, square) }
+};
+
+Field.fill := proc(this: *Self, machine: *mut Machine, square: usize) {
+    (left:, top:) = (square % this*.across * SIDE, square / this*.across * SIDE);
+    (right:, bottom:) = (math.min(left + SIDE, this*.columns), math.min(top + SIDE, this*.rows));
+    (x0:, x1:) = (this.x(f64.from(left)), this.x(f64.from(right)));
+    (y0:, y1:) = (this.y(f64.from(top)), this.y(f64.from(bottom)));
+    all := machine.over(.{ .low = math.min(x0, x1), .high = math.max(x0, x1) }, .{ .low = math.min(y0, y1), .high = math.max(y0, y1) }, this*.root);
+    known: Known = .mixed;
+    if all.defined == .none or all.high < 0.0 { known = .outside }
+    if all.defined == .all and all.low > 0.0 { known = .inside if this*.region else .outside }
+    this*.known[square]* = known;
+    if known != .mixed { return }
+    out := this*.values[square * CORNERS..][..CORNERS];
+    x: [LANES]f64 = undefined;
+    y: [LANES]f64 = undefined;
+    places: [LANES]usize = undefined;
+    n: usize = 0;
+    for j: in top..=bottom {
+        for i: in left..=right {
+            x[n] = this.x(f64.from(i));
+            y[n] = this.y(f64.from(j));
+            places[n] = (j - top) * EDGE + i - left;
+            n += 1;
+            if n == LANES or i == right and j == bottom {
+                row := machine.block(x&, y&, this*.root);
+                for k: in 0..n { out[places[k]]* = row*[k] }
+                n = 0;
+            }
+        }
+    }
+};
+
+// A place where the line crosses the side of a cell, and its neighbours.
+Crossing := struct { at: [2]f32, next: [2]u32 = [formulas.NONE, formulas.NONE], line: bool, done: bool = false };
+
+Tracer := struct {
+    field: *Field,
+    machine: *mut Machine,
+    crossings: List(Crossing) = .{ },
+    of_side: *mut []u32,             // for each side of a cell: its crossing
+    a: Allocator,
+    fig: *mut figure.Figure,
+};
+
+inside := proc(v: f64) -> bool { return v >= 0.0 };
+
+// The crossing on the side between two corners, found by halving.
+Tracer.crossing := proc(this: *mut Self, i: usize, j: usize, upright: bool, first: f64, second: f64) -> u32 {
+    f := this*.field;
+    id := (j * (f*.columns + 1) + i) * 2 + usize.from(upright);
+    known := this*.of_side[id]*;
+    if known != formulas.NONE { return known }
+    (x:, y:) = (f64.from(i), f64.from(j));
+    (low:, high:) = (f64.from(0.0), f64.from(1.0));
+    (at_low:, at_high:) = (first, second);
+    for _ in 0..14 {
+        middle := (low + high) * 0.5;
+        v := this*.machine.at(f.x(x if upright else x + middle), f.y(y + middle if upright else y), f*.root);
+        if inside(v) == inside(first) { (low, at_low) = (middle, v) } else { (high, at_high) = (middle, v) }
+    }
+    // a line only when the values close in on 0 (not a pole, a jump, or the
+    // end of where there is a value)
+    begun := math.fabs(first) + math.fabs(second);
+    line := math.fabs(at_low) + math.fabs(at_high) <= 0.25 * begun;
+    if first - first != 0.0 or second - second != 0.0 { line = math.fabs(at_low) + math.fabs(at_high) < 1.0e-3 }
+    t := (low + high) * 0.5;
+    p := f*.plot*.plane;
+    at: [2]f32 = [
+        p.x + f32.from(f*.step_x * (x if upright else x + t)),
+        p.y + f32.from(f*.step_y * (y + t if upright else y)),
+    ];
+    this*.fig.keep(this*.crossings mut&.append(this*.a, .{ .at = at, .line = line }));
+    n := u32.from(this*.crossings.elems.len) - 1;
+    this*.of_side[id]* = n;
+    return n;
+};
+
+Tracer.join := proc(this: *mut Self, a: u32, b: u32) {
+    list := this*.crossings.elems;
+    (p:, q:) = (list[a], list[b]);
+    if !p*.line or !q*.line { return }
+    p*.next[0 if p*.next[0] == formulas.NONE else 1] = b;
+    q*.next[0 if q*.next[0] == formulas.NONE else 1] = a;
+};
+
+// (For `formula`.) An equation or an inequality in x and y: the plane in
+// smaller and smaller squares.
+Plot.formula_plane := proc(this: *mut Self, m: *mut Note, f: *Formula, look: FormulaLook, region: bool, dashed: bool) {
+    fig := this*.fig;
+    a := fig*.a;
+    plane := this*.plane;
+    if !(plane.w > 1.0) or !(plane.h > 1.0) { return }
+    columns := usize.from(math.ceil(f64.from(plane.w) / CELL));
+    rows := usize.from(math.ceil(f64.from(plane.h) / CELL));
+    (across:, down:) = ((columns + SIDE - 1) / SIDE, (rows + SIDE - 1) / SIDE);
+    squares := across * down;
+    part := math.max(1, squares / 16);
+    many := (squares + part - 1) / part;
+    field := Field{
+        .plot = this,
+        .root = f*.root,
+        .columns = columns,
+        .rows = rows,
+        .across = across,
+        .down = down,
+        .step_x = f64.from(plane.w) / f64.from(columns),
+        .step_y = f64.from(plane.h) / f64.from(rows),
+        .values = fig.got(a.alloc(f64, squares * CORNERS))? orelse return,
+        .known = fig.got(a.alloc(Known, squares))? orelse return,
+        .machines = fig.got(a.alloc(Machine, many))? orelse return,
+        .part = part,
+        .region = region,
+    };
+    for k: in field.machines { k* = fig.got(Machine.new(a, f))? orelse return }
+    if fig*.pool? => pool: { fig.keep(pool.each(squares, part, fill_field, field&)) } else {
+        for k: in 0..many { fill_field(k * part, math.min(squares, (k + 1) * part), field&) }
+    }
+    if fig*.why != null { return }
+    tracer := Tracer{ .field = field&, .machine = field.machines[0], .of_side = fig.got(a.alloc(u32, (columns + 1) * (rows + 1) * 2))? orelse return, .a = a, .fig = fig };
+    for id: in tracer.of_side { id* = formulas.NONE }
+    fill_first := fig*.s.points.elems.len;
+    for j: in 0..rows {
+        run: ?usize = null;          // whole cells beside each other
+        for i: in 0..columns {
+            known := field.known[j / SIDE * across + i / SIDE]*;
+            whole := known == .inside;
+            if known == .mixed {
+                v := [field&.value(i, j, 0, 0), field&.value(i, j, 1, 0), field&.value(i, j, 1, 1), field&.value(i, j, 0, 1)];
+                n: usize = 0;
+                for k: in v& { n += usize.from(inside(k*)) }
+                whole = n == 4;
+                if n > 0 and n < 4 { tracer mut&.cell(i, j, v&, region) }
+            }
+            if !region { continue }
+            if whole and run == null { run = i }
+            if (!whole or i + 1 == columns) and run != null {
+                field&.box(fig, run?, i + 1 if whole else i, j);
+                run = null;
+            }
+        }
+    }
+    c := this.color_of(m, look.color, look.opacity);
+    if region and fig*.s.points.elems.len > fill_first {
+        fig.keep(fig*.s mut&.add(.{ .area = .{ .first = fill_first, .count = fig*.s.points.elems.len - fill_first, .color = color.fade(c, look.fill) } }));
+    }
+    this.trace_lines(tracer mut&, c, look.width? orelse fig*.theme.line, dashed);
+};
+
+// Cells beside each other that are all inside.
+Field.box := proc(this: *Self, fig: *mut figure.Figure, from: usize, to: usize, row: usize) {
+    p := this*.plot*.plane;
+    (left:, right:) = (p.x + f32.from(this*.step_x * f64.from(from)), p.x + f32.from(this*.step_x * f64.from(to)));
+    (top:, bottom:) = (p.y + f32.from(this*.step_y * f64.from(row)), p.y + f32.from(this*.step_y * f64.from(row + 1)));
+    for q: in [[left, top], [right, top], [right, bottom], [left, bottom], scene.BREAK]& { fig.keep(fig*.s mut&.point(q*[0], q*[1])) }
+};
+
+// A cell that the line goes through: its line, and the part that is inside.
+Tracer.cell := proc(this: *mut Self, i: usize, j: usize, v: *[4]f64, region: bool) {
+    p := this*.field*.plot*.plane;
+    (step_x:, step_y:) = (this*.field*.step_x, this*.field*.step_y);
+    corners := [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]];
+    found: [4]u32 = undefined;
+    n: usize = 0;
+    for k: usize in 0..4 {
+        if region and inside(v*[k]) {
+            c := corners[k];
+            this*.fig.keep(this*.fig*.s mut&.point(p.x + f32.from(step_x * f64.from(c[0])), p.y + f32.from(step_y * f64.from(c[1]))));
+        }
+        if inside(v*[k]) == inside(v*[(k + 1) % 4]) { continue }
+        // the sides: above, right, below, left
+        (a:, b:) = (v*[k], v*[(k + 1) % 4]);
+        if k > 1 { (a, b) = (b, a) }
+        id := this.crossing(i + usize.from(k == 1), j + usize.from(k == 2), k == 1 or k == 3, a, b);
+        if this*.fig*.why != null { return }
+        found[n] = id;
+        n += 1;
+        if region {
+            at := this*.crossings.elems[id]*.at;
+            this*.fig.keep(this*.fig*.s mut&.point(at[0], at[1]));
+        }
+    }
+    if region { this*.fig.keep(this*.fig*.s mut&.point(f32.nan, f32.nan)) }
+    if n == 2 {
+        this.join(found[0], found[1]);
+        return;
+    }
+    // two lines: the middle says which corners belong together
+    f := this*.field;
+    middle := inside(this*.machine.at(f.x(f64.from(i) + 0.5), f.y(f64.from(j) + 0.5), f*.root));
+    if middle == inside(v*[0]) {
+        this.join(found[0], found[1]);
+        this.join(found[2], found[3]);
+    } else {
+        this.join(found[3], found[0]);
+        this.join(found[1], found[2]);
+    }
+};
+
+// The crossings, from neighbour to neighbour: lines, and then what is closed.
+Plot.trace_lines := proc(this: *mut Self, t: *mut Tracer, c: color.Color, width: f32, dashed: bool) {
+    fig := this*.fig;
+    first := fig*.s.points.elems.len;
+    list := t*.crossings.elems;
+    for closed: in [false, true]& {
+        for start: in 0..list.len {
+            p := list[start];
+            if p*.done or !p*.line or p*.next[0] == formulas.NONE or (!closed* and p*.next[1] != formulas.NONE) { continue }
+            if fig*.s.points.elems.len > first { fig.keep(fig*.s mut&.point(f32.nan, f32.nan)) }
+            at := u32.from(start);
+            while at != formulas.NONE and !list[at]*.done {
+                q := list[at];
+                q*.done = true;
+                fig.keep(fig*.s mut&.point(q*.at[0], q*.at[1]));
+                next := formulas.NONE;
+                for k: in q*.next& {
+                    if k* != formulas.NONE and !list[k*]*.done { next = k* }
+                }
+                at = next;
+            }
+            if closed* { fig.keep(fig*.s mut&.point(p*.at[0], p*.at[1])) }
+        }
+    }
+    if fig*.s.points.elems.len == first { return }
+    fig.keep(fig*.s mut&.add(.{ .lines = .{ .first = first, .count = fig*.s.points.elems.len - first, .color = c, .width = width, .dash = width * 3.0 if dashed else 0.0 } }));
+};

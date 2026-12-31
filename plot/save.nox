@@ -1,0 +1,154 @@
+// Plots as files and pictures. Neither a window nor a graphics card nor any
+// other program is needed.
+std := import("std.nox");
+using std.prelude;
+image := import("codec/image.nox");
+color := import("color.nox");
+figure := import("figure.nox");
+_layout := import("layout.nox");
+raster := import("raster.nox");
+svg := import("svg.nox");
+lettering := import("lettering.nox");
+errors := import("errors.nox");
+Error := errors.Error;
+Plot := figure.Plot;
+Figure := figure.Figure;
+Pool := std.jobs.Pool;
+
+export {
+    Options,
+    Job,
+    picture,
+    save,
+    text,
+}
+
+// How a file or a picture is made. Sizes are in points; a PNG has `scale`
+// pixels for each.
+Options := struct {
+    size: [2]f32 = [720.0, 440.0],
+    scale: f32 = 2.0,
+    theme: color.Theme = color.LIGHT,
+    letters: svg.Letters = .outlines,        // of an SVG: shapes, or text that can be selected
+    allocator: Allocator = std.heap.allocator,
+    seconds: f64 = 0.0,                      // what `p.seconds()` says
+    pool: ?*mut Pool = null,                 // threads to work with (null: `save` starts some of its own)
+};
+
+LARGEST: f32 = 30000.0;              // points across or down
+
+// Everything one figure needs; `finish` frees it.
+Job := struct {
+    arena: std.heap.ArenaAllocator,
+    fonts: lettering.Fonts,
+    fig: Figure,
+    own: ?*mut Pool = null,
+};
+
+// (made in place: the figure keeps pointers into it)
+Job.begin := proc(this: *mut Self, o: *Options) -> Result(Error) {
+    for v: in o*.size& {
+        if !(v* >= 1.0) { return .no_size }
+        if v* > LARGEST { return .too_large }
+    }
+    if !(o*.scale > 0.0) { return .no_size }
+    this*.arena = std.heap.ArenaAllocator.new(o*.allocator);
+    this*.own = null;
+    a := this*.arena mut&.allocator();
+    fonts := lettering.Fonts.new();
+    if fonts.err => e: {
+        this*.arena mut&.drop();
+        return .{ .err = e };
+    }
+    this*.fonts = fonts.ok;
+    pool := o*.pool;
+    if pool == null {
+        // (without threads everything still works, on this one)
+        this*.own = std.jobs.Pool.start(o*.allocator, .{ }).ok orelse null;
+        pool = this*.own;
+    }
+    this*.fig = .{
+        .a = a,
+        .s = .{ .a = a, .size = o*.size, .paper = o*.theme.paper },
+        .theme = o*.theme,
+        .measure = this*.fonts&.measure(),
+        .pool = pool,
+        .resolution = f64.from(o*.scale),
+        .seconds = o*.seconds,
+    };
+    return .ok;
+};
+
+Job.finish := proc(this: *mut Self) {
+    if this*.own? => p: { p.stop() }
+    this*.arena mut&.drop();
+};
+
+Job.picture := proc(this: *mut Self, o: *Options) -> Result(Error, image.Image) {
+    if this*.fig.why? => e: { return .{ .err = e } }
+    return raster.render(o*.allocator, this*.fig.s&, this*.fonts&, o*.scale, this*.fig.pool);
+};
+
+Kind := union { svg:, png: };
+
+kind_of := proc(path: *[]u8) -> ?Kind {
+    if path.ends_with(".svg"&) { return .svg }
+    if path.ends_with(".png"&) { return .png }
+    return null;
+};
+
+Job.write := proc(this: *mut Self, path: *[]u8, kind: Kind, o: *Options) -> Result(Error) {
+    if this*.fig.why? => e: { return .{ .err = e } }
+    a := this*.arena mut&.allocator();
+    bytes: *[]u8 = undefined;
+    if kind == .svg {
+        bytes = try svg.write(a, this*.fig.s&, this*.fonts&, o*.letters);
+    } else {
+        pic := try raster.render(a, this*.fig.s&, this*.fonts&, o*.scale, this*.fig.pool);
+        png := image.png.encode(a, pic&);
+        if png.err => e: { return .{ .err = errors.of_image(e) } }
+        bytes = png.ok;
+    }
+    written := std.fs.write_file(std.Stream.blocking(), path, bytes);
+    if written.err => e: { return .{ .err = .{ .file = e } } }
+    return .ok;
+};
+
+// Writes the plot that `body` describes to a file, `.svg` or `.png`:
+//
+//     try plot.save("coffee.svg"&, .{ }, proc(p:) {
+//         p.title("A cup of coffee");
+//         p.line(minutes&, degrees&, "measured");
+//     });
+//
+// `body` is called two or three times: it says what the plot shows, and
+// computes nothing that changes from call to call.
+save := proc(path: *[]u8, options: Options, body: proc(p: *mut Plot)) -> Result(Error) {
+    kind := kind_of(path)? orelse return .unknown_kind;
+    job: Job = undefined;
+    try job mut&.begin(options&);
+    defer job mut&.finish();
+    while job.fig mut&.next() { body(job.fig.root?) }
+    return job mut&.write(path, kind, options&);
+};
+
+// The plot as a picture in memory, which is the caller's (`drop` it with the
+// allocator of the options).
+picture := proc(options: Options, body: proc(p: *mut Plot)) -> Result(Error, image.Image) {
+    job: Job = undefined;
+    try job mut&.begin(options&);
+    defer job mut&.finish();
+    while job.fig mut&.next() { body(job.fig.root?) }
+    return job mut&.picture(options&);
+};
+
+// The plot as the text of an SVG file, which is the caller's.
+text := proc(options: Options, body: proc(p: *mut Plot)) -> Result(Error, *mut []u8) {
+    job: Job = undefined;
+    try job mut&.begin(options&);
+    defer job mut&.finish();
+    while job.fig mut&.next() { body(job.fig.root?) }
+    if job.fig.why? => e: { return .{ .err = e } }
+    made := try svg.write(job.arena mut&.allocator(), job.fig.s&, job.fonts&, options.letters);
+    return .{ .ok = try options.allocator.dupe(made) };
+};

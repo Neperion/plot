@@ -1,0 +1,256 @@
+// Finished plots, each made by one procedure of this file and written into a
+// folder:
+//
+//     nox run -O fast examples/gallery.nox -- FOLDER [dark]     (default: gallery)
+//
+// All numbers are computed here, but for `speeds`, which are those of sci's
+// own comparison (bench/ in its repository).
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+plot := import("../plot.nox");
+
+static folder: *[]u8 = "gallery"&;
+static theme: plot.Theme = plot.LIGHT;
+static took: [16]f64 = undefined;       // milliseconds for each picture
+static made: usize = 0;
+
+path := proc(name: *str) -> *str { return f"{folder#s}/{name}".allocate(std.heap.allocator).ok orelse std.panic("out of memory") };
+
+normal := proc(r: std.random.Random) -> f64 {
+    return math.sqrt(-2.0 * math.log(1.0 - r.float(f64))) * math.cos(2.0 * math.pi * r.float(f64));
+};
+
+coffee := proc() -> Result(plot.Error) {
+    minutes := [0, 5, 10, 15, 20, 30, 40, 50, 60, 75, 90];
+    degrees := [91.2, 78.9, 70.8, 61.7, 57.4, 45.1, 39.9, 32.8, 30.4, 25.2, 24.1];
+    return plot.save(path("coffee.svg"&), .{ .theme = theme }, proc(p:) {
+        p.title("A cup of coffee cools to the room's temperature");
+        p.x("minutes");
+        p.y("°C", .{ .from = 0 });
+        p.points(minutes&, degrees&, "measured");
+        p.curve(proc(x:) -> { return 21.0 + 70.0 * math.exp(-x / 30.0) }, "Newton's law");
+        p.horizontal(21.0, "the room");
+    });
+};
+
+speeds := proc() -> Result(plot.Error) {
+    work := ["multiply"&, "solve"&, "QR"&, "FFT of 2²⁰"&];
+    return plot.save(path("speeds.svg"&), .{ .theme = theme }, proc(p:) {
+        p.title("Matrices of 1000 by 1000, on one thread");
+        p.subtitle("less is better");
+        p.y("milliseconds");
+        p.bars(work&, [31.0, 23.0, 39.0, 14.5]&, "Nox (sci)", .{ .values = true });
+        p.bars(work&, [29.0, 20.0, 39.0, 28.0]&, "NumPy", .{ .values = true });
+        p.bars(work&, [28.0, 24.0, 36.0, 31.0]&, "Julia", .{ .values = true });
+    });
+};
+
+histogram := proc() -> Result(plot.Error) {
+    a := std.heap.allocator;
+    random := std.random.Xoshiro256.new(7);
+    values := try a.alloc(f64, 1_000_000);
+    defer a.free(values);
+    for v: in values { v* = normal(random mut&.random()) }
+    return plot.save(path("histogram.svg"&), .{ .theme = theme }, proc(p:) {
+        p.title("A million random numbers");
+        p.x("value");
+        p.y("density");
+        p.histogram(values, "counted", .{ .share = true });
+        p.curve(proc(x:) -> { return math.exp(-x * x / 2.0) / math.sqrt(2.0 * math.pi) }, "normal distribution");
+    });
+};
+
+poles := proc() -> Result(plot.Error) {
+    return plot.save(path("poles.svg"&), .{ .theme = theme }, proc(p:) {
+        p.title("Poles and jumps are gaps");
+        p.x("angle", .{ .from = -2.0 * math.pi, .to = 2.0 * math.pi, .ticks = .pi });
+        p.curve(proc(x:) -> { return math.tan(x) }, "tan x");
+        p.curve(proc(x:) -> { return 1.0 / x }, "1/x", .{ .dashed = true });
+        p.curve(proc(x:) -> { return math.floor(x) }, "floor x");
+        p.curve(proc(x:) -> { return math.sqrt(x) }, "√x");
+    });
+};
+
+errors := proc() -> Result(plot.Error) {
+    // y' = -y from 1, up to 2
+    COUNT := 12;
+    steps: [COUNT]f64 = undefined;
+    euler: [COUNT]f64 = undefined;
+    middle: [COUNT]f64 = undefined;
+    runge: [COUNT]f64 = undefined;
+    for i: in 0..COUNT {
+        n := usize.from(1) << (i + 1);
+        h := 2.0 / f64.from(n);
+        (e:, m:, r:) = (f64.from(1.0), f64.from(1.0), f64.from(1.0));
+        for _ in 0..n {
+            e -= h * e;
+            m -= h * (m - h * 0.5 * m);
+            r *= 1.0 - h + h * h / 2.0 - h * h * h / 6.0 + h * h * h * h / 24.0;
+        }
+        exact := math.exp(-2.0);
+        steps[i] = h;
+        euler[i] = math.fabs(e - exact);
+        middle[i] = math.fabs(m - exact);
+        runge[i] = math.fabs(r - exact);
+    }
+    return plot.save(path("errors.svg"&), .{ .theme = theme }, proc(p:) {
+        p.title("Runge–Kutta: half the step, a sixteenth of the error");
+        p.x("step", .{ .scale = .log });
+        p.y("error", .{ .scale = .log });
+        p.legend(.ends);
+        for (name:, error:) in [("Euler"&, euler&), ("midpoint"&, middle&), ("Runge–Kutta"&, runge&)] {
+            p.line(steps&, error, name*);
+            p.points(steps&, error, name*);
+        }
+    });
+};
+
+springs := proc() -> Result(plot.Error) {
+    return plot.save(path("springs.svg"&), .{ .size = [760.0, 520.0], .theme = theme }, proc(p:) {
+        p.title("Four springs, each damped more than the last");
+        p.grid(.{ .columns = 2, .same_y = true });
+        for d: in [0.05, 0.15, 0.4, 1.0]& {
+            p.plot(proc(q:) {
+                q.title(f"damping {d*}");
+                q.x("s", .{ .from = 0, .to = 20 });
+                q.y("cm");
+                q.curve(proc(t:) -> { return 10.0 * math.exp(-d* * t) * math.cos(2.0 * t) }, "place");
+                q.curve(proc(t:) -> { return 10.0 * math.exp(-d* * t) }, "envelope", .{ .dashed = true });
+            });
+        }
+    });
+};
+
+plate := proc() -> Result(plot.Error) {
+    a := std.heap.allocator;
+    COLUMNS := 300;
+    ROWS := 200;
+    height := try a.alloc(f64, COLUMNS * ROWS);
+    defer a.free(height);
+    for h: in height, i: usize in 0.. {
+        (x:, y:) = (f64.from(i % COLUMNS) * 12.0 / 299.0 - 6.0, f64.from(i / COLUMNS) * 8.0 / 199.0 - 4.0);
+        h* = math.sin(x * x * 0.3 + y) * math.cos(y * 1.3 - x) * math.exp(-(x * x + y * y) / 30.0);
+    }
+    return plot.save(path("plate.png"&), .{ .theme = theme }, proc(p:) {
+        p.title("A wave on a plate");
+        p.x("x (cm)");
+        p.y("y (cm)");
+        p.heatmap(height, COLUMNS, "height (mm)", .{ .x = .{ .from = -6.0, .to = 6.0 }, .y = .{ .from = -4.0, .to = 4.0 }, .map = .diverging });
+    });
+};
+
+walks := proc() -> Result(plot.Error) {
+    // where 2000 random walks are after each step: the middle, and nine tenths of them
+    a := std.heap.allocator;
+    STEPS := 200;
+    WALKS := 2000;
+    at := try a.alloc(f64, WALKS);
+    defer a.free(at);
+    for v: in at { v* = 0.0 }
+    low: [STEPS]f64 = undefined;
+    middle: [STEPS]f64 = undefined;
+    high: [STEPS]f64 = undefined;
+    random := std.random.Xoshiro256.new(3);
+    for s: in 0..STEPS {
+        if s > 0 {
+            for v: in at { v* += normal(random mut&.random()) }
+        }
+        std.sort.sort(at);
+        low[s] = at[WALKS / 20]*;
+        middle[s] = at[WALKS / 2]*;
+        high[s] = at[WALKS * 19 / 20]*;
+    }
+    return plot.save(path("walks.svg"&), .{ .theme = theme }, proc(p:) {
+        p.title("How far two thousand random walks get");
+        p.x("steps");
+        p.y("distance");
+        p.band(plot.every(1.0), low&, high&, "nine of ten walks");
+        p.line(plot.every(1.0), middle&, "the middle one");
+        p.curve(proc(s:) -> { return 1.645 * math.sqrt(s) }, "1.645 √steps", .{ .dashed = true });
+    });
+};
+
+samples := proc() -> Result(plot.Error) {
+    a := std.heap.allocator;
+    values := try a.alloc(f32, 10_000_000);
+    defer a.free(values);
+    random := std.random.Xoshiro256.new(7);
+    level: f64 = 0.0;
+    for v: in values {
+        level += normal(random mut&.random()) * 0.01;
+        v* = f32.from(level + normal(random mut&.random()) * 0.3);
+    }
+    values[7_000_000]* = 60.0;
+    return plot.save(path("samples.svg"&), .{ .theme = theme }, proc(p:) {
+        p.title("Ten million samples, and the one that is wrong");
+        p.x("seconds");
+        p.y("volts");
+        p.line(plot.every(1.0e-6), values, "probe");
+        p.note(7.0, 60.0, "a single sample");
+    });
+};
+
+attractor := proc() -> Result(plot.Error) {
+    a := std.heap.allocator;
+    N := 3_000_000;
+    xs := try a.alloc(f32, N);
+    ys := try a.alloc(f32, N);
+    defer a.free(xs);
+    defer a.free(ys);
+    (x:, y:) = (0.1, 0.1);
+    for u: in xs, v: in ys {
+        (x, y) = (math.sin(-1.4 * y) + math.cos(-1.4 * x), math.sin(1.6 * x) + 0.7 * math.cos(1.6 * y));
+        u* = f32.from(x);
+        v* = f32.from(y);
+    }
+    return plot.save(path("attractor.png"&), .{ .size = [720.0, 560.0], .theme = plot.DARK }, proc(p:) {
+        p.title("Three million places of one point");
+        p.points(xs, ys);
+    });
+};
+
+equation := proc() -> Result(plot.Error) {
+    a := std.heap.allocator;
+    curve := plot.Formula.parse(a, "sin(x y) = cos x + y/3"&).ok;
+    region := plot.Formula.parse(a, "x² + y² < 25"&).ok;
+    defer curve mut&.drop();
+    defer region mut&.drop();
+    return plot.save(path("equation.svg"&), .{ .theme = theme }, proc(p:) {
+        p.title("An equation, as it was typed");
+        p.x("x", .{ .from = -10, .to = 10 });
+        p.y("y", .{ .from = -7, .to = 7 });
+        p.same_scale();
+        p.formula(curve&, "sin(x y) = cos x + y/3");
+        p.formula(region&, "x² + y² < 25");
+    });
+};
+
+times := proc() -> Result(plot.Error) {
+    names := ["coffee"&, "speeds"&, "histogram"&, "poles"&, "errors"&, "springs"&, "plate"&, "walks"&, "samples"&, "attractor"&, "equation"&];
+    return plot.save(path("times.svg"&), .{ .theme = theme }, proc(p:) {
+        p.title("Making each of these pictures");
+        p.subtitle("with its data, from nothing to the file");
+        p.x("milliseconds");
+        p.bars(names&, took&[0..names.len], "", .{ .across = true, .values = true });
+    });
+};
+
+run := proc(make: *proc() -> Result(plot.Error)) {
+    s := std.Stream.blocking();
+    from := s.now(.monotonic);
+    r := make*();
+    if r.err => e: { std.panic(f"no plot: {e.describe()}") }
+    took[made] = f64.from(s.now(.monotonic) - from) / 1.0e6;
+    made += 1;
+};
+
+main := proc() -> Result(std.Error) {
+    args := std.process.args();
+    if args.len > 1 { folder = args[1]* }
+    if args.len > 2 and args[2]*.eq("dark"&) { theme = plot.DARK }
+    try std.fs.make_dirs(std.Stream.blocking(), folder);
+    for make: in [coffee&, speeds&, histogram&, poles&, errors&, springs&, plate&, walks&, samples&, attractor&, equation&, times&]& { run(make*) }
+    for ms: in took&[0..made], i: usize in 0.. { std.debug.print(f"{i}: {ms*#.1} ms\n") }
+    return .ok;
+};

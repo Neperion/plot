@@ -1,0 +1,723 @@
+// Where everything goes: the ranges of the axes, their ticks and labels, the
+// title and the names of the series, and several plots lined up with each
+// other. Nothing overlaps and nothing is cut off, since each text is
+// measured before the marks get what is left.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+column := import("column.nox");
+scale := import("scale.nox");
+scene := import("scene.nox");
+color := import("color.nox");
+figure := import("figure.nox");
+_marks := import("marks.nox");
+Bounds := column.Bounds;
+Scale := scale.Scale;
+Rect := scene.Rect;
+Color := color.Color;
+Plot := figure.Plot;
+Figure := figure.Figure;
+AxisState := figure.AxisState;
+Entry := figure.Entry;
+
+export { Room }
+
+EDGE: f32 = 14.0;                    // around the figure
+
+// What stands around the marks.
+Room := struct { left: f32 = 0.0, top: f32 = 0.0, right: f32 = 0.0, bottom: f32 = 0.0 };
+
+// ---------------------------------------------------------------- ranges
+
+// The range of an axis, from what is asked for and what the data spans.
+Plot.settle_axis := proc(this: *mut Self, s: *mut AxisState, view: ?figure.Span, up: bool) {
+    fig := this*.fig;
+    log := s*.axis.scale == .log;
+    if s*.names? => names: {
+        s*.low = -0.5;
+        s*.high = f64.from(names.len) - 0.5;
+        return;
+    }
+    if view? => v: {
+        s*.low = v.from;
+        s*.high = v.to;
+        if !(v.to > v.from) or (log and v.from <= 0.0) { fig.fail(.bad_range) }
+        return;
+    }
+    b := s*.data;
+    b mut&.join(s*.curves);
+    (low:, high:) = (b.low, b.high);
+    if log { low = b.positive }
+    if !(low <= high) { (low, high) = (0.1, 10.0) if log else (-10.0, 10.0) }
+    if (s*.foot or s*.axis.zero) and !log {
+        low = math.min(low, 0.0);
+        high = math.max(high, 0.0);
+    }
+    if low == high {
+        size := math.fabs(low) * 0.1 if low != 0.0 else 1.0;
+        if log { (low, high) = (low / 2.0, high * 2.0) } else { (low, high) = (low - size, high + size) }
+    }
+    if log {
+        if s*.foot { low = math.pow(10.0, math.floor(math.log10(low) - 1.0e-9)) }
+        if s*.room {
+            k := math.pow(high / low, 0.05 if up else 0.025);
+            if !s*.foot { low /= k }
+            high *= k;
+        }
+    } else if s*.room {
+        size := (high - low) * (0.06 if up else 0.12 if s*.words else 0.025);
+        // (bars and areas stand on the axis: no space under their foot)
+        if !(low == 0.0 and (s*.foot or s*.axis.zero)) { low -= size }
+        if !(high == 0.0 and s*.foot) { high += size }
+    }
+    if !log and !s*.room {
+        // (data up to 9.99999 is an axis up to 10)
+        step := scale.step_for((high - low) / 10.0);
+        (a:, b:) = (math.round(low / step) * step, math.round(high / step) * step);
+        if math.fabs(a - low) < 0.012 * (high - low) { low = a }
+        if math.fabs(b - high) < 0.012 * (high - low) { high = b }
+    }
+    (low, high) = scale.roomy(low, high, log);
+    if s*.axis.from? => v: { low = v }
+    if s*.axis.to? => v: { high = v }
+    if low - low != 0.0 or high - high != 0.0 or (log and (s*.axis.from? orelse 1.0) <= 0.0) or (s*.axis.from != null and s*.axis.to != null and !(high > low)) {
+        fig.fail(.bad_range);
+        (low, high) = (1.0, 10.0);
+    }
+    // (an axis from 0 whose data are all below it is empty, but it is an axis)
+    if !(high > low) {
+        size := math.fabs(low if s*.axis.to == null else high) * 0.1 + (0.0 if log else 1.0);
+        if s*.axis.to == null { high = low + size } else { low = high * 0.1 if log else high - size }
+    }
+    s*.low = low;
+    s*.high = high;
+};
+
+// One range for an axis of several plots.
+share := proc(parts: *[]*mut Plot, across: bool) {
+    all := Bounds{ };
+    (foot:, room:) = (false, false);
+    for q: in parts {
+        s := q**.ax& if across else q**.ay&;
+        all mut&.join(s*.data);
+        all mut&.join(s*.curves);
+        foot = foot or s*.foot;
+        room = room or s*.room;
+    }
+    for q: in parts {
+        s := q**.ax mut& if across else q**.ay mut&;
+        if s*.names != null { continue }
+        s*.data = all;
+        s*.foot = foot;
+        s*.room = room;
+    }
+};
+
+// (For the layout.) Decides the ranges of all axes.
+Plot.settle := proc(this: *mut Self) {
+    parts := this*.parts.elems;
+    if parts.len == 0 {
+        this.settle_axis(this*.ax mut&, this*.view_x, false);
+        this.settle_axis(this*.ay mut&, this*.view_y, true);
+        return;
+    }
+    g := this*.grid_of;
+    if g.same_x { share(parts, true) }
+    if g.same_y { share(parts, false) }
+    for q: in parts { q*.settle() }
+};
+
+// ---------------------------------------------------------------- room
+
+// (For the layout.) How large the title is.
+Plot.title_size := proc(this: *Self) -> f32 {
+    t := this*.fig*.theme.title;
+    return t * 0.84 if this*.small else t;
+};
+
+// How much of a text is its first line, in a width: all of it, or up to the
+// last space before the edge (up to the first one after it, if there is none).
+Figure.first_line := proc(this: *Self, text: *str, size: f32, bold: bool, width: f32) -> usize {
+    if this.width(text, size, bold) <= width { return text.len }
+    end: usize = 0;
+    bytes: *[]u8 = text;
+    for b: in bytes, i: usize in 0.. {
+        if b* != ' ' { continue }
+        if end > 0 and this.width(text.part(0, i), size, bold) > width { break }
+        end = i;
+    }
+    return end if end > 0 else text.len;
+};
+
+Figure.lines := proc(this: *Self, text: *str, size: f32, bold: bool, width: f32) -> f32 {
+    rest := text;
+    count: usize = 0;
+    while rest.len > 0 {
+        n := this.first_line(rest, size, bold, width);
+        rest = rest.part(math.min(n + 1, rest.len), rest.len);
+        count += 1;
+    }
+    return f32.from(count);
+};
+
+// Writes them, and says how high they are.
+Figure.write_lines := proc(this: *mut Self, at: [2]f32, text: *str, size: f32, c: Color, bold: bool, width: f32) -> f32 {
+    rest := text;
+    y := at[1];
+    while rest.len > 0 {
+        n := this.first_line(rest, size, bold, width);
+        this.write([at[0], y + size], rest.part(0, n), size, c, bold);
+        rest = rest.part(math.min(n + 1, rest.len), rest.len);
+        y += size * 1.27;
+    }
+    return y - at[1];
+};
+
+// The height of title and subtitle.
+Plot.head := proc(this: *Self, width: f32) -> f32 {
+    fig := this*.fig;
+    h: f32 = 0.0;
+    size := this.title_size();
+    if this*.title_text.len > 0 { h += fig.lines(this*.title_text, size, true, width) * size * 1.27 + 5.0 }
+    if this*.subtitle_text.len > 0 { h += fig.lines(this*.subtitle_text, fig*.theme.text, false, width) * fig*.theme.text * 1.27 + 4.0 }
+    return h;
+};
+
+SWATCH: f32 = 16.0;
+
+entry_width := proc(fig: *Figure, e: *Entry) -> f32 {
+    return (10.0 if e*.swatch == .box or e*.swatch == .dot else SWATCH) + 6.0 + fig.width(e*.name, fig*.theme.text);
+};
+
+// How the names stand: beside the label of the vertical axis when there is
+// room, else in rows of their own.
+Names := struct { rows: usize = 0, beside: bool = false, width: f32 = 0.0 };
+
+// (For the layout.) How much room the names above the marks take.
+Plot.names := proc(this: *Self, width: f32) -> Names {
+    fig := this*.fig;
+    if this*.legend_place != .top or this*.entries.elems.len == 0 or this*.told { return .{ } }
+    all: f32 = 0.0;
+    rows: usize = 1;
+    line: f32 = 0.0;
+    for e: in this*.entries.elems {
+        w := entry_width(fig, e);
+        if line > 0.0 and line + 16.0 + w > width {
+            rows += 1;
+            line = 0.0;
+        }
+        line += w + (16.0 if line > 0.0 else 0.0);
+        all += w + (16.0 if all > 0.0 else 0.0);
+    }
+    label := fig.width(this*.ay.label, fig*.theme.text);
+    // (what the colours say stands there too)
+    free := this*.heat == null or this*.heat?.label.len == 0;
+    return .{ .rows = rows, .beside = rows == 1 and free and all + label + 24.0 <= width, .width = all };
+};
+
+// Where the names are: not at the lines' ends where the scale of the colours is.
+Plot.names_at := proc(this: *Self) -> figure.Legend {
+    return .right if this*.legend_place == .ends and this*.heat != null else this*.legend_place;
+};
+
+// The width that names take at the right (at most two fifths of it all).
+Plot.side_names := proc(this: *Self, width: f32) -> f32 {
+    wide: f32 = 0.0;
+    for e: in this*.entries.elems { wide = math.max(wide, this*.fig.width(e*.name, this*.fig*.theme.text) + (0.0 if this.names_at() == .ends else SWATCH + 6.0)) }
+    return math.min(wide + 18.0, width * 0.4);
+};
+
+// The space that texts need on each side of the marks.
+Plot.room := proc(this: *mut Self, width: f32, height: f32) -> Room {
+    fig := this*.fig;
+    text := fig*.theme.text;
+    r := Room{ .top = this.head(width), .bottom = 4.0, .left = 0.0, .right = 6.0 };
+    names := this.names(width);
+    row := text * 1.35 + 7.0;
+    label := this*.ay.label.len > 0 or (this*.heat != null and this*.heat?.label.len > 0);
+    r.top += f32.from(names.rows) * row if names.rows > 0 and !names.beside else 0.0;
+    r.top += row if label or names.beside else 8.0;
+    if this*.ax.axis.ticks != .none { r.bottom += text * 1.2 + 6.0 }
+    if this*.ax.label.len > 0 { r.bottom += text * 1.35 + 4.0 }
+    // the labels of the ticks
+    sy := this*.ay&.scale(math.max(height - r.top - r.bottom, 10.0), 0.0);
+    y_ticks := this.ticks_of(this*.ay&, sy&, false);
+    most: f32 = 0.0;
+    for t: in y_ticks { most = math.max(most, fig.width(t*.label, text)) }
+    // (names of bars take at most two fifths of the width)
+    if this*.ay.names != null { most = math.min(most, width * 0.4) }
+    r.left = most + 9.0 if most > 0.0 else 1.0;
+    if this*.heat? => h: {
+        s := Scale{ .low = h.low, .high = h.high, .from = f64.from(math.max(height - r.top - r.bottom, 10.0)), .to = 0.0 };
+        wide: f32 = 0.0;
+        if fig.got(scale.ticks(fig*.a, s&, .numbers, f64.from(text) * 3.2))? => ticks: {
+            for t: in ticks { wide = math.max(wide, fig.width(t*.label, text)) }
+        }
+        r.right += 14.0 + 12.0 + 6.0 + wide;
+    }
+    if this*.legend_place == .ends or this*.legend_place == .right {
+        r.right += this.side_names(width);
+    }
+    // half of the last label below stands over the edge
+    sx := this*.ax&.scale(0.0, math.max(width - r.left - r.right, 10.0));
+    x_ticks := this.ticks_of(this*.ax&, sx&, true);
+    if x_ticks.len > 0 and this*.ax.names == null {
+        // (either may be at the right: an axis can be reversed)
+        for t: in [x_ticks[0], x_ticks[x_ticks.len - 1]]& {
+            (at:, half:) = (f32.from(sx&.place(t**.at)), fig.width(t**.label, text) * 0.5);
+            r.right = math.max(r.right, at + half - f32.from(math.max(sx.from, sx.to)) + 2.0);
+            r.left = math.max(r.left, half - at - EDGE + 2.0);
+        }
+        if fig*.steady? => least: {
+            // (whichever label comes to the edge next has its room, with a minus sign too)
+            sign := fig.width("−"&, text);
+            for t: in x_ticks { r.right = math.max(r.right, (fig.width(t*.label, text) + (0.0 if t*.at < 0.0 else sign)) * 0.5 + 2.0) }
+            (r.left, r.right) = (math.max(r.left, least[0]), math.max(r.right, least[1]));
+        }
+    }
+    return r;
+};
+
+// The scale of an axis between two places.
+AxisState.scale := proc(this: *Self, from: f32, to: f32) -> Scale {
+    s := Scale{ .kind = this*.axis.scale if this*.names == null else .linear, .low = this*.low, .high = this*.high, .from = f64.from(from), .to = f64.from(to) };
+    // (names are read from the top down)
+    down := from > to;
+    if this*.axis.reversed != (this*.names != null and down) { (s.from, s.to) = (s.to, s.from) }
+    return s;
+};
+
+// (For the layout.) The ticks of an axis with labels that fit beside each
+// other.
+Plot.ticks_of := proc(this: *mut Self, s: *AxisState, sc: *Scale, across: bool) -> *mut []scale.Tick {
+    fig := this*.fig;
+    text := fig*.theme.text;
+    none: *mut []scale.Tick = std.mem.empty(scale.Tick);
+    if s*.names? => names: {
+        // (more names than there is room for: every second is written, or every third...)
+        widest: f32 = 0.0;
+        for n: in names { widest = math.max(widest, fig.width(n*, text)) }
+        need := math.min(widest, text * 2.6) + 6.0 if across else text * 1.15;
+        each := math.fabs(sc*.to - sc*.from) / f64.from(math.max(names.len, 1));
+        step := usize.from(math.clamp(math.ceil(f64.from(need) / math.max(each, 1.0e-3)), 1.0, f64.from(math.max(names.len, 1))));
+        list := fig.got(fig*.a.alloc(scale.Tick, (names.len + step - 1) / step))? orelse return none;
+        room := each * f64.from(step) - 6.0;
+        for t: in list, i: usize in 0.. {
+            t* = .{ .at = f64.from(i * step), .label = fig.shortened(names[i * step]*, f32.from(room) if across else 1.0e6) };
+        }
+        return list;
+    }
+    if !across { return fig.got(scale.ticks(fig*.a, sc, s*.axis.ticks, f64.from(text) * 3.2))? orelse none }
+    // labels beside each other: as many as fit, which depends on how long they are
+    room := f64.from(text) * 4.0;
+    ticks := none;
+    for _ in 0..12 {
+        ticks = fig.got(scale.ticks(fig*.a, sc, s*.axis.ticks, room))? orelse return none;
+        wide: f32 = 0.0;
+        for t: in ticks { wide = math.max(wide, fig.width(t*.label, text)) }
+        need := f64.from(wide + text * 2.4);
+        if need <= room { break }
+        room = need;
+    }
+    return ticks;
+};
+
+// The text, or as much of it as fits, with `…`.
+Figure.shortened := proc(this: *mut Self, bytes: *str, room: f32) -> *str {
+    if this.width(bytes, this*.theme.text) <= room { return bytes }
+    raw: *[]u8 = bytes;
+    n := raw.len;
+    while n > 0 {
+        n -= 1;
+        // (never within a letter of several bytes)
+        if raw[n]* & 0xc0 == 0x80 { continue }
+        t := this.text(f"{raw[0..n]#s}…");
+        if this.width(t, this*.theme.text) <= room { return t }
+    }
+    return "…"&;
+};
+
+// Whether two plots show series of the same names and colours.
+same_names := proc(p: *Plot, q: *Plot) -> bool {
+    if p*.entries.elems.len != q*.entries.elems.len or q*.entries.elems.len == 0 or q*.legend_place != .top { return false }
+    for a: in p*.entries.elems, b: in q*.entries.elems {
+        if !a*.name.eq(b*.name) or a*.color != b*.color { return false }
+    }
+    return true;
+};
+
+// Gives each plot its place: the marks of plots above each other begin at
+// the same line, and so do those beside each other.
+Plot.place := proc(this: *mut Self, cell: Rect) {
+    this*.cell = cell;
+    parts := this*.parts.elems;
+    fig := this*.fig;
+    if parts.len == 0 {
+        this.set_plane(this.room(cell.w, cell.h));
+        return;
+    }
+    g := this*.grid_of;
+    columns := math.max(1, math.min(g.columns, parts.len));
+    rows := (parts.len + columns - 1) / columns;
+    // names that all of them share are said once
+    same := parts.len > 1;
+    for q: in parts { same = same and same_names(parts[0]*, q*) }
+    for q: in parts { q**.told = same }
+    this*.told = !same;
+    if same {
+        this*.entries mut&.clear();
+        for e: in parts[0]**.entries.elems { fig.keep(this*.entries mut&.append(fig*.a, e*)) }
+    }
+    names := this.names(cell.w);
+    head := this.head(cell.w);
+    top := head + (6.0 if head > 0.0 else 0.0);
+    beside := names.rows == 1 and fig.width(this*.title_text, this.title_size(), true) + names.width + 24.0 < cell.w and head > 0.0;
+    if names.rows > 0 and !beside { top += f32.from(names.rows) * (fig*.theme.text * 1.35 + 7.0) }
+    this*.names_beside = beside;
+    w := (cell.w - g.gap * f32.from(columns - 1)) / f32.from(columns);
+    h := (cell.h - top - g.gap * f32.from(rows - 1)) / f32.from(rows);
+    rooms := fig.got(fig*.a.alloc(Room, parts.len))? orelse return;
+    for q: in parts, i: usize in 0.. {
+        q**.small = true;
+        rooms[i]* = q*.room(w, h);
+    }
+    for q: in parts, i: usize in 0.. {
+        r := rooms[i]*;
+        for other: in rooms, k: usize in 0.. {
+            if k % columns == i % columns {
+                r.left = math.max(r.left, other*.left);
+                r.right = math.max(r.right, other*.right);
+            }
+            if k / columns == i / columns {
+                r.top = math.max(r.top, other*.top);
+                r.bottom = math.max(r.bottom, other*.bottom);
+            }
+        }
+        q**.cell = .{ .x = cell.x + (w + g.gap) * f32.from(i % columns), .y = cell.y + top + (h + g.gap) * f32.from(i / columns), .w = w, .h = h };
+        q*.set_plane(r);
+    }
+};
+
+// (For the layout.) Puts the marks between the room that texts take.
+Plot.set_plane := proc(this: *mut Self, r: Room, again: bool = false) {
+    c := this*.cell;
+    // (on whole points, so that its lines are sharp)
+    x := math.round(c.x + r.left);
+    y := math.round(c.y + r.top);
+    this*.plane = .{ .x = x, .y = y, .w = math.max(math.round(c.x + c.w - r.right) - x, 4.0), .h = math.max(math.round(c.y + c.h - r.bottom) - y, 4.0) };
+    p := this*.plane;
+    named := this*.ax.names != null or this*.ay.names != null;
+    if this*.equal and !named and this*.ax.axis.scale == .linear and this*.ay.axis.scale == .linear {
+        // the axis with the longer steps shows more
+        (ux:, uy:) = ((this*.ax.high - this*.ax.low) / f64.from(p.w), (this*.ay.high - this*.ay.low) / f64.from(p.h));
+        s := this*.ax mut& if ux < uy else this*.ay mut&;
+        size := math.max(ux, uy) * f64.from(p.w if ux < uy else p.h);
+        middle := (s*.low + s*.high) * 0.5;
+        s*.low = middle - size * 0.5;
+        s*.high = middle + size * 0.5;
+    }
+    this*.sx = this*.ax&.scale(p.x, p.x + p.w);
+    this*.sy = this*.ay&.scale(p.y + p.h, p.y);
+    this*.x_ticks = this.ticks_of(this*.ax&, this*.sx&, true);
+    this*.y_ticks = this.ticks_of(this*.ay&, this*.sy&, false);
+    if again or this*.ay.names != null { return }
+    // (the axis may show more than was thought, and have longer labels)
+    most: f32 = 0.0;
+    for t: in this*.y_ticks { most = math.max(most, this*.fig.width(t*.label, this*.fig*.theme.text)) }
+    if most + 8.0 > r.left {
+        wider := r;
+        wider.left = most + 9.0;
+        this.set_plane(wider, true);
+    }
+};
+
+// ---------------------------------------------------------------- drawing
+
+Figure.rule := proc(this: *mut Self, a: [2]f32, b: [2]f32, c: Color, width: f32 = 1.0) {
+    this.keep(this*.s mut&.add(.{ .rule = .{ .a = a, .b = b, .color = c, .width = width } }));
+};
+
+Figure.write := proc(this: *mut Self, at: [2]f32, text: *str, size: f32, c: Color, bold: bool = false, anchor: scene.Anchor = .start) {
+    if text.len == 0 { return }
+    this.keep(this*.s mut&.add(.{ .text = .{ .at = at, .text = text, .size = size, .color = c, .bold = bold, .anchor = anchor } }));
+};
+
+// What lies under the marks: the grid.
+Plot.draw_under := proc(this: *mut Self) {
+    fig := this*.fig;
+    p := this*.plane;
+    t := fig*.theme;
+    faint := color.fade(t.grid, 0.55);
+    // (bars need no lines along them)
+    bars := this*.bar_series > 0 or this*.histograms > 0;
+    if this*.ay.names == null and !this*.across {
+        for k: in this*.y_ticks {
+            y := f32.from(this*.sy&.place(k*.at));
+            fig.rule([p.x, y], [p.x + p.w, y], t.grid if k*.label.len > 0 else faint);
+        }
+    }
+    if this*.ax.names == null and (!bars or this*.across) {
+        for k: in this*.x_ticks {
+            x := f32.from(this*.sx&.place(k*.at));
+            fig.rule([x, p.y], [x, p.y + p.h], t.grid if k*.label.len > 0 else faint);
+        }
+    }
+    if this*.has_curves and !bars { this.draw_zero() }
+    fig.keep(fig*.s mut&.add(.{ .clip = p }));
+};
+
+// Where the axes cross, for formulas.
+Plot.draw_zero := proc(this: *mut Self) {
+    fig := this*.fig;
+    p := this*.plane;
+    if this*.ay.axis.scale == .linear and this*.ay.low < 0.0 and this*.ay.high > 0.0 {
+        y := f32.from(this*.sy&.place(0.0));
+        fig.rule([p.x, y], [p.x + p.w, y], fig*.theme.axis);
+    }
+    if this*.ax.axis.scale == .linear and this*.ax.low < 0.0 and this*.ax.high > 0.0 {
+        x := f32.from(this*.sx&.place(0.0));
+        // (not beside the edge, where the numbers stand already)
+        if math.min(x - p.x, p.x + p.w - x) > p.w * 0.05 { fig.rule([x, p.y], [x, p.y + p.h], fig*.theme.axis) }
+    }
+};
+
+// What stands around them and over them: axes, labels, names.
+Plot.draw_over := proc(this: *mut Self) {
+    fig := this*.fig;
+    p := this*.plane;
+    t := fig*.theme;
+    fig.keep(fig*.s mut&.add(.{ .clip = null }));
+    this.draw_words();
+    // the axis that marks stand on
+    if this*.across {
+        x := f32.from(this*.sx&.place(0.0)) if this*.sx.kind == .linear else p.x;
+        if x >= p.x and x <= p.x + p.w { fig.rule([x, p.y], [x, p.y + p.h], t.axis) }
+    } else {
+        y := p.y + p.h;
+        if this*.sy.kind == .linear and this*.ay.foot { y = math.clamp(f32.from(this*.sy&.place(0.0)), p.y, p.y + p.h) }
+        fig.rule([p.x, y], [p.x + p.w, y], t.axis);
+    }
+    for k: in this*.y_ticks {
+        y := f32.from(this*.sy&.place(k*.at));
+        label := k*.label if this*.ay.names == null else fig.shortened(k*.label, p.x - this*.cell.x - 8.0);
+        fig.write([p.x - 8.0, y + t.text * 0.36], label, t.text, t.ink if this*.ay.names != null else t.muted, false, .end);
+    }
+    under := p.y + p.h + t.text * 1.2 + 5.0;
+    (first:, last:) = (this*.cell.x - 9.0, this*.cell.x + this*.cell.w + 9.0);
+    before: ?(f32, f32) = null;
+    for k: in this*.x_ticks {
+        if k*.label.len == 0 { continue }
+        // (one at the edge stays in the picture, and isn't written on the one before)
+        half := fig.width(k*.label, t.text) * 0.5;
+        x := math.clamp(f32.from(this*.sx&.place(k*.at)), math.min(first + half, last - half), last - half);
+        if before? => o: and math.fabs(x - o.0) < half + o.1 + 3.0 { continue }
+        before = (x, half);
+        fig.write([x, under], k*.label, t.text, t.ink if this*.ax.names != null else t.muted, false, .middle);
+    }
+    fig.write([p.x + p.w * 0.5, under + t.text * 1.35 + 4.0], fig.shortened(this*.ax.label, this*.cell.w), t.text, t.muted, false, .middle);
+    this.draw_head();
+    if this*.heat? => h: { this.draw_heat(h) }
+    if this.names_at() == .ends { this.draw_ends() }
+    if this.names_at() == .right {
+        x := this*.cell.x + this*.cell.w - this.side_names(this*.cell.w) + 4.0;
+        n := this*.entries.elems.len;
+        for e: in this*.entries.elems, i: usize in 0.. {
+            y := p.y + t.text + f32.from(i) * t.text * 1.7;
+            if y + t.text * 1.7 > p.y + p.h and i + 1 < n {
+                fig.write([x, y], fig.text(f"and {n - i} more"), t.text, t.muted);
+                break;
+            }
+            this.draw_entry(e, x, y, this*.cell.x + this*.cell.w - x);
+        }
+    }
+};
+
+// Title, subtitle, the label of the vertical axis and the names.
+Plot.draw_head := proc(this: *mut Self) {
+    fig := this*.fig;
+    t := fig*.theme;
+    c := this*.cell;
+    y := c.y;
+    size := this.title_size();
+    if this*.title_text.len > 0 {
+        y += fig.write_lines([c.x, y], this*.title_text, size, t.ink, true, c.w) + 5.0;
+    }
+    if this*.subtitle_text.len > 0 {
+        y += fig.write_lines([c.x, y], this*.subtitle_text, t.text, t.muted, false, c.w) + 4.0;
+    }
+    names := this.names(c.w);
+    row := t.text * 1.35 + 7.0;
+    several := this*.parts.elems.len > 0;
+    beside := this*.names_beside if several else names.beside;
+    if names.rows > 0 {
+        x := c.x + c.w - names.width if beside else c.x;
+        at := y + t.text;
+        if beside { at = c.y + this.title_size() if several else this*.plane.y - row + t.text }
+        for e: in this*.entries.elems {
+            w := entry_width(fig, e);
+            if !beside and x > c.x and x + w > c.x + c.w {
+                x = c.x;
+                at += row;
+            }
+            this.draw_entry(e, x, at, c.x + c.w - x);
+            x += w + 16.0;
+        }
+    }
+    if !several {
+        taken := fig.width(this*.heat?.label, t.text) + 12.0 if this*.heat != null else 0.0;
+        fig.write([c.x, this*.plane.y - row + t.text], fig.shortened(this*.ay.label, math.max(c.w - taken, c.w * 0.4)), t.text, t.muted);
+    }
+};
+
+// (`room` is what it may take of the width)
+Plot.draw_entry := proc(this: *mut Self, e: *Entry, x: f32, y: f32, room: f32) {
+    fig := this*.fig;
+    t := fig*.theme;
+    c := color.fade(e*.color, 0.3 if e*.hidden else 1.0);
+    middle := y - t.text * 0.35;
+    after := x + SWATCH + 6.0;
+    switch e*.swatch {
+        .line, .dash do {
+            first := fig*.s.points.elems.len;
+            fig.keep(fig*.s mut&.point(x + 1.0, middle));
+            fig.keep(fig*.s mut&.point(x + SWATCH - 1.0, middle));
+            fig.keep(fig*.s mut&.add(.{ .lines = .{ .first = first, .count = 2, .color = c, .width = 2.5, .dash = 4.0 if e*.swatch == .dash else 0.0 } }));
+        }
+        .dot => shape: do {
+            first := fig*.s.points.elems.len;
+            fig.keep(fig*.s mut&.point(x + 5.0, middle));
+            this.draw_dots(first, 1, c, 4.0, shape, 0.0);
+            after = x + 16.0;
+        }
+        .box do {
+            fig.keep(fig*.s mut&.add(.{ .box = .{ .at = .{ .x = x, .y = middle - 5.0, .w = 10.0, .h = 10.0 }, .color = c, .radius = 2.5, .round = .all } }));
+            after = x + 16.0;
+        }
+    }
+    fig.write([after, y], fig.shortened(e*.name, room - (after - x)), t.text, color.fade(t.ink, 0.4 if e*.hidden else 0.85));
+    fig.keep(fig*.spots mut&.append(fig*.a, .{ .at = .{ .x = x - 4.0, .y = y - t.text - 4.0, .w = entry_width(fig, e) + 8.0, .h = t.text + 10.0 }, .name = e*.name }));
+};
+
+// Each line's name where it ends; names that would touch move apart.
+Plot.draw_ends := proc(this: *mut Self) {
+    fig := this*.fig;
+    t := fig*.theme;
+    p := this*.plane;
+    row := t.text * 1.3;
+    last := p.y - row;
+    // from the top down
+    for _ in this*.entries.elems {
+        next: ?*mut Entry = null;
+        for e: in this*.entries.elems {
+            if e*.end? => y: and (next == null or y < next?*.end?) { next = e }
+        }
+        e := next? orelse break;
+        y := math.max(e*.end?, last + row);
+        e*.end = null;
+        last = y;
+        fig.write([p.x + p.w + 8.0, y + t.text * 0.36], fig.shortened(e*.name, this*.cell.x + this*.cell.w - p.x - p.w - 8.0), t.text, t.ink);
+        first := fig*.s.points.elems.len;
+        fig.keep(fig*.s mut&.point(p.x + p.w + 2.0, y));
+        this.draw_dots(first, 1, e*.color, 2.5, .circle, 0.0);
+    }
+};
+
+// The scale of the colours, beside the marks.
+Plot.draw_heat := proc(this: *mut Self, h: figure.Heat) {
+    fig := this*.fig;
+    t := fig*.theme;
+    p := this*.plane;
+    box := Rect{ .x = p.x + p.w + 14.0, .y = p.y, .w = 12.0, .h = p.h };
+    STEPS := 128;
+    pixels := fig.got(fig*.a.alloc(Color, STEPS))? orelse return;
+    for c: in pixels, i: usize in 0.. { c* = t&.at(h.map, 1.0 - (f64.from(i) + 0.5) / f64.from(STEPS)) }
+    fig.keep(fig*.s mut&.add(.{ .picture = .{ .at = box, .width = 1, .height = STEPS, .pixels = pixels, .smooth = true } }));
+    s := Scale{ .low = h.low, .high = h.high, .from = f64.from(p.y + p.h), .to = f64.from(p.y) };
+    if fig.got(scale.ticks(fig*.a, s&, .numbers, f64.from(t.text) * 3.2))? => ticks: {
+        for k: in ticks { fig.write([box.x + box.w + 6.0, f32.from(s&.place(k*.at)) + t.text * 0.36], k*.label, t.text, t.muted) }
+    }
+    fig.write([this*.cell.x + this*.cell.w, p.y - t.text * 0.35 - 7.0], fig.shortened(h.label, this*.cell.w * (1.0 if this*.ay.label.len == 0 else 0.6) - 12.0), t.text, t.muted, false, .end);
+};
+
+// ---------------------------------------------------------------- parts and rounds
+
+// One of several plots in this one: `p.plot(proc(q:) { q.line(...) })`.
+Plot.plot := proc(this: *mut Self, body: proc(q: *mut Plot)) {
+    q := this.begin_part()? orelse return;
+    body(q);
+    if this*.fig*.stage == .draw { q.draw_over() }
+};
+
+// (For the layout.) The next of the plots in this one.
+Plot.begin_part := proc(this: *mut Self) -> ?*mut Plot {
+    fig := this*.fig;
+    if fig*.why != null { return null }
+    q: *mut Plot = undefined;
+    if this*.part < this*.parts.elems.len {
+        q = this*.parts.elems[this*.part]*;
+    } else {
+        q = fig.got(fig*.a.create(Plot))? orelse return null;
+        q* = .{ .fig = fig };
+        fig.keep(this*.parts mut&.append(fig*.a, q));
+    }
+    this*.part += 1;
+    q.begin();
+    if fig*.stage == .draw { q.draw_under() }
+    return q;
+};
+
+// Whether any plot has marks that need the second round.
+Plot.wants_sample := proc(this: *Self) -> bool {
+    if this*.has_curves or this*.histograms > 0 { return true }
+    for q: in this*.parts.elems {
+        if q*.wants_sample() { return true }
+    }
+    return false;
+};
+
+// Ends a round and begins the next: true while the body is to be called.
+//
+//     while fig mut&.next() { body(fig.root?) }
+Figure.next := proc(this: *mut Self) -> bool {
+    if this*.why != null { return false }
+    if this*.root == null {
+        p := this.got(this*.a.create(Plot))? orelse return false;
+        p* = .{ .fig = this, .view_x = this*.view_x, .view_y = this*.view_y };
+        this*.root = p;
+        return true;
+    }
+    root := this*.root?;
+    this*.handles = 0;
+    all := Rect{ .x = EDGE, .y = EDGE - 2.0, .w = this*.s.size[0] - EDGE * 2.0, .h = this*.s.size[1] - EDGE * 2.0 + 4.0 };
+    switch this*.stage {
+        .measure do {
+            root.settle();
+            this*.stage = .sample if root.wants_sample() else .draw;
+        }
+        .sample do {
+            root.settle();
+            this*.stage = .draw;
+        }
+        .draw do {
+            root.draw_over_all();
+            return false;
+        }
+    }
+    // (a curve is looked at where it will be drawn: the places are settled for both rounds)
+    root.place(all);
+    if this*.why != null { return false }
+    root.begin();
+    if this*.stage == .draw and root*.parts.elems.len == 0 { root.draw_under() }
+    return true;
+};
+
+// (For the layout.) What is drawn when all marks are.
+Plot.draw_over_all := proc(this: *mut Self) {
+    fig := this*.fig;
+    if this*.parts.elems.len == 0 { this.draw_over() } else { this.draw_head() }
+    if fig*.left_out > 0 {
+        text := fig.text(f"{fig*.left_out} value{"s"& if fig*.left_out > 1 else ""&} of 0 or less left out: a logarithmic axis has no place for them");
+        fig.write([fig*.s.size[0] - EDGE, fig*.s.size[1] - 4.0], fig.shortened(text, (fig*.s.size[0] - EDGE * 2.0) * 1.25), fig*.theme.text * 0.8, fig*.theme.muted, false, .end);
+    }
+    fig*.s.title = this*.title_text;
+};

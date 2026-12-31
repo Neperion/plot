@@ -1,0 +1,174 @@
+// Colours: the ones that tell series apart, the maps from numbers to
+// colours, and the themes.
+//
+// The eight series colours are given out in one fixed order and never
+// repeated: neighbours in that order stay apart for people who don't see red
+// or green, on white and on the dark paper (checked by tests/color_test.nox).
+// The colour maps get steadily darker (or lighter, on dark paper), so that
+// they show what is more and what is less even in grey: there is no rainbow.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+image := import("codec/image.nox");
+
+export {
+    Color,
+    Theme,
+    Map,
+    rgb,
+    mix,
+    over,
+    fade,
+    LIGHT,
+    DARK,
+}
+
+// 8 bits each, the colour not multiplied by its opacity.
+Color := image.Rgba;
+
+// `rgb(0x257de0)`
+rgb := proc(hex: u32) -> Color {
+    return .{ .r = u8.truncate(hex >> 16), .g = u8.truncate(hex >> 8), .b = u8.truncate(hex), .a = 255 };
+};
+
+// The same colour, `k` (0 to 1) times as opaque.
+fade := proc(c: Color, k: f32) -> Color {
+    return .{ .r = c.r, .g = c.g, .b = c.b, .a = u8.from(f32.from(c.a) * math.clamp(k, 0.0, 1.0) + 0.5) };
+};
+
+// `top` seen over `below`, which is opaque.
+over := proc(top: Color, below: Color) -> Color {
+    k := f32.from(top.a) / 255.0;
+    part := proc(t: u8, b: u8, k: f32) -> u8 { return u8.from(f32.from(t) * k + f32.from(b) * (1.0 - k) + 0.5) };
+    return .{ .r = part(top.r, below.r, k), .g = part(top.g, below.g, k), .b = part(top.b, below.b, k), .a = 255 };
+};
+
+// Which way a colour map goes.
+Map := union {
+    sequential:,             // from the paper's colour to full: how much
+    diverging:,              // blue below the middle, red above it, grey in between: which side of it
+};
+
+// What a plot looks like. `LIGHT` and `DARK` are two; copy one and change it.
+Theme := struct {
+    paper: Color,            // the background
+    ink: Color,              // the title
+    muted: Color,            // axis labels, notes
+    grid: Color,
+    axis: Color,
+    series: [8]Color,        // in the order they are given out
+    ramp: [6]Color,          // a sequential map's steps, from little to much
+    below: [3]Color,         // a diverging map's, from the middle down
+    above: [3]Color,         // and up
+    text: f32 = 12.0,        // the size of labels, in points of the picture
+    title: f32 = 16.0,
+    line: f32 = 2.0,         // the width of lines
+    marker: f32 = 4.0,       // the radius of points
+};
+
+// The colours on white paper.
+LIGHT := Theme{
+    .paper = rgb(0xffffff),
+    .ink = rgb(0x191919),
+    .muted = rgb(0x666666),
+    .grid = rgb(0xececec),
+    .axis = rgb(0xb8b8b8),
+    .series = [
+        rgb(0x257de0),
+        rgb(0xf47230),
+        rgb(0x00b894),
+        rgb(0xf2a600),
+        rgb(0xee7fac),
+        rgb(0x008a17),
+        rgb(0x6a4ce2),
+        rgb(0xec4647),
+    ],
+    .ramp = [rgb(0xeef5fe), rgb(0xb6d5f8), rgb(0x6aabf1), rgb(0x257de0), rgb(0x1757ac), rgb(0x0b2d5e)],
+    .below = [rgb(0xefefef), rgb(0x6aabf1), rgb(0x1757ac)],
+    .above = [rgb(0xefefef), rgb(0xf08a7e), rgb(0xb42a2b)],
+};
+
+// The colours on dark paper.
+DARK := Theme{
+    .paper = rgb(0x191919),
+    .ink = rgb(0xefefef),
+    .muted = rgb(0x9c9c9c),
+    .grid = rgb(0x2c2c2c),
+    .axis = rgb(0x5a5a5a),
+    .series = [
+        rgb(0x338ced),
+        rgb(0xe76624),
+        rgb(0x00a888),
+        rgb(0xd28e05),
+        rgb(0xe24d8b),
+        rgb(0x0aac23),
+        rgb(0x9887ef),
+        rgb(0xeb6263),
+    ],
+    .ramp = [rgb(0x1c2733), rgb(0x0f4a96), rgb(0x2370cd), rgb(0x519ced), rgb(0x9dc8f7), rgb(0xe6f1fe)],
+    .below = [rgb(0x383838), rgb(0x2370cd), rgb(0x9dc8f7)],
+    .above = [rgb(0x383838), rgb(0xd04a45), rgb(0xf6b3aa)],
+};
+
+// The colour at `t` (0 to 1) of a map; what is not a number is clear.
+Theme.at := proc(this: *Self, map: Map, t: f64) -> Color {
+    if t != t { return .{ .r = 0, .g = 0, .b = 0, .a = 0 } }
+    k := f32.from(math.clamp(t, 0.0, 1.0));
+    switch map {
+        .sequential do { return along(this*.ramp&, k) }
+        .diverging do { return along(this*.above&, k * 2.0 - 1.0) if k >= 0.5 else along(this*.below&, 1.0 - k * 2.0) }
+    }
+};
+
+along := proc(steps: *[]Color, k: f32) -> Color {
+    at := k * f32.from(steps.len - 1);
+    i := math.min(usize.from(at), steps.len - 2);
+    return mix(steps[i]*, steps[i + 1]*, at - f32.from(i));
+};
+
+// The colour `k` (0 to 1) of the way from `a` to `b`, as the eye sees it
+// (in Oklab, where equal steps look equal).
+mix := proc(a: Color, b: Color, k: f32) -> Color {
+    p := to_lab(a);
+    q := to_lab(b);
+    c := from_lab([p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k, p[2] + (q[2] - p[2]) * k]);
+    c.a = u8.from(f32.from(a.a) + (f32.from(b.a) - f32.from(a.a)) * k + 0.5);
+    return c;
+};
+
+linear := proc(v: u8) -> f32 {
+    x := f32.from(v) / 255.0;
+    return x / 12.92 if x <= 0.04045 else math.pow((x + 0.055) / 1.055, 2.4);
+};
+
+coded := proc(v: f32) -> u8 {
+    x := math.clamp(v, 0.0, 1.0);
+    y := x * 12.92 if x <= 0.0031308 else 1.055 * math.pow(x, 1.0 / 2.4) - 0.055;
+    return u8.from(y * 255.0 + 0.5);
+};
+
+// sRGB to Oklab (Björn Ottosson, 2020).
+to_lab := proc(c: Color) -> [3]f32 {
+    (r:, g:, b:) = (linear(c.r), linear(c.g), linear(c.b));
+    l := math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    m := math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    s := math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return [
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    ];
+};
+
+from_lab := proc(c: [3]f32) -> Color {
+    l := c[0] + 0.3963377774 * c[1] + 0.2158037573 * c[2];
+    m := c[0] - 0.1055613458 * c[1] - 0.0638541728 * c[2];
+    s := c[0] - 0.0894841775 * c[1] - 1.2914855480 * c[2];
+    (l3:, m3:, s3:) = (l * l * l, m * m * m, s * s * s);
+    return .{
+        .r = coded(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3),
+        .g = coded(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3),
+        .b = coded(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3),
+        .a = 255,
+    };
+};

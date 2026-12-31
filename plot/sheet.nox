@@ -1,0 +1,257 @@
+// A list of formulas that a person types, as in a graphing calculator:
+// `y = a sin(b x)`, `a = 2`, `f(x) = x²`, `f(x) > y`. Definitions are used by
+// all the others, in any order, and each letter that nothing defines becomes
+// a number to choose, for a slider.
+//
+//     sheet := plot.Sheet.new(a);
+//     try sheet mut&.add("y = a sin(b x)"&);
+//     ...in each frame:
+//     sheet mut&.read();                       // what was typed since
+//     for n: in sheet.numbers.elems { _ = u.slider(n*.name, n*.value mut&, n*.low, n*.high) }
+//     p.sheet(sheet&);
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+formulas := import("formula.nox");
+machines := import("machine.nox");
+figure := import("figure.nox");
+marks := import("marks.nox");
+graph := import("graph.nox");
+Formula := formulas.Formula;
+Definition := formulas.Definition;
+Plot := figure.Plot;
+
+export {
+    Number,
+    Row,
+    Sheet,
+}
+
+// One line of a sheet. The program may let a person change `text`.
+Row := struct {
+    text: String = .{ },
+    hidden: bool = false,
+    problem: ?formulas.Problem = null,   // why it can't be read
+    value: ?f64 = null,                  // what it comes to, if it is a number
+    slot: ?usize = null,                 // which of the series' colours it has, once it has a picture
+    // Internal.
+    formula: ?Formula = null,
+    read: String = .{ },                 // its text as it was read last
+    number: bool = false,                // `a = 3`: a number to choose, written down
+};
+
+// A letter's number.
+Number := struct {
+    name: *str,
+    value: f32 = 1.0,
+    low: f32 = -10.0,
+    high: f32 = 10.0,
+    used: bool = true,                   // a formula has this letter
+    // Internal.
+    before: f32 = 1.0,
+    row: ?usize = null,                  // the line that says it: `a = 3`
+};
+
+// The lines, and the numbers that their letters stand for.
+Sheet := struct {
+    a: Allocator,
+    rows: List(Row) = .{ },
+    numbers: List(Number) = .{ },
+    slots: usize = 0,
+    fresh: bool = true,                  // something is to be read again
+};
+
+// An empty sheet; `drop` frees it.
+Sheet.new := proc(a: Allocator) -> Self { return .{ .a = a } };
+
+Sheet.drop := proc(this: *mut Self) {
+    for r: in this*.rows.elems { this.drop_row(r) }
+    this*.rows mut&.drop(this*.a);
+    for n: in this*.numbers.elems { this*.a.free(raw(n*.name)) }
+    this*.numbers mut&.drop(this*.a);
+};
+
+raw := proc(text: *str) -> *[]u8 { return text };
+
+// (Internal.) Forgets what a line was read as.
+Sheet.drop_formula := proc(_: *Self, r: *mut Row) {
+    if r*.formula? => f: { f mut&.drop() }
+    r*.formula = null;
+};
+
+// (Internal.) Frees a line.
+Sheet.drop_row := proc(this: *mut Self, r: *mut Row) {
+    this.drop_formula(r);
+    r*.text mut&.drop(this*.a);
+    r*.read mut&.drop(this*.a);
+};
+
+// One more line.
+Sheet.add := proc(this: *mut Self, text: *str) -> Result(AllocError) {
+    r := Row{ .text = try String.from(this*.a, text) };
+    added := this*.rows mut&.append(this*.a, r);
+    if added == .err {
+        r.text mut&.drop(this*.a);
+        return added;
+    }
+    this*.fresh = true;
+    return .ok;
+};
+
+// Takes a line away.
+Sheet.remove := proc(this: *mut Self, i: usize) {
+    r := this*.rows mut&.remove(i);
+    this.drop_row(r mut&);
+    this*.fresh = true;
+};
+
+// The number of a letter (null: no line has that letter).
+Sheet.number := proc(this: *Self, name: *str) -> ?*mut Number {
+    for n: in this*.numbers.elems {
+        if n*.name.eq(name) { return n }
+    }
+    return null;
+};
+
+// (Internal.) The number of a letter, made if there is none yet.
+Sheet.need := proc(this: *mut Self, name: *str, value: f64) -> Result(AllocError, *mut Number) {
+    if this.number(name)? => n: { return .{ .ok = n } }
+    kept := try this*.a.dupe(raw(name));
+    added := this*.numbers mut&.append(this*.a, .{ .name = (*str).from_unchecked(kept) });
+    if added.err => e: {
+        this*.a.free(kept);
+        return .{ .err = e };
+    }
+    n := this*.numbers.elems[this*.numbers.elems.len - 1];
+    n.start(f32.from(value));
+    return .{ .ok = n };
+};
+
+// A slider around a value: from -10 to 10, or further.
+Number.start := proc(this: *mut Self, value: f32) {
+    this*.value = value;
+    this*.before = value;
+    while (value > this*.high or value < this*.low) and this*.high < 1.0e30 {
+        this*.low *= 10.0;
+        this*.high *= 10.0;
+    }
+};
+
+// Reads what changed since the last time: lines that were typed in, numbers
+// that were moved. Call it before the sheet is drawn, in every frame; it
+// costs nothing when nothing changed.
+Sheet.read := proc(this: *mut Self) -> Result(AllocError) {
+    for r: in this*.rows.elems { this*.fresh = this*.fresh or !r*.text.text.eq(r*.read.text) }
+    if this*.fresh { try this.read_again() }
+    // a slider writes its number into its line
+    for n: in this*.numbers.elems {
+        if n*.value == n*.before { continue }
+        n*.before = n*.value;
+        if n*.row? => i: {
+            r := this*.rows.elems[i];
+            r*.text mut&.clear();
+            v := tidy(n*.value);
+            if v == math.round(v) { try r*.text mut&.print(this*.a, f"{n*.name} = {v#.0f}") } else { try r*.text mut&.print(this*.a, f"{n*.name} = {v}") }
+            r*.read mut&.clear();
+            try r*.read mut&.append(this*.a, r*.text.text);
+        }
+    }
+    for r: in this*.rows.elems {
+        if r*.formula == null { continue }
+        f := r*.formula?;
+        for name: in f.names.elems, i: usize in 0.. {
+            if this.number(name*)? => n: { f.values.elems[i]* = f64.from(n*.value) }
+        }
+        r*.value = null;
+        if f.kind == .number or f.kind == .definition and f.defines?.arguments.len == 0 and !r*.number {
+            arena := std.heap.ArenaAllocator.new(this*.a);
+            defer arena mut&.drop();
+            m := try machines.Machine.new(arena mut&.allocator(), f&);
+            r*.value = m mut&.at(f64.nan, f64.nan, f.root);
+        }
+    }
+    return .ok;
+};
+
+// (1.2300001 of a slider is 1.23)
+tidy := proc(v: f32) -> f64 { return math.round(f64.from(v) * 100.0) / 100.0 if math.fabs(v) < 1.0e6 else f64.from(v) };
+
+// (Internal.) Reads every line, with the definitions of all.
+Sheet.read_again := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    for n: in this*.numbers.elems {
+        n*.used = false;
+        n*.row = null;
+    }
+    // every line by itself first: what do they define?
+    known := List(Definition){ };
+    first := List(Formula){ };       // (the definitions point into these)
+    defer {
+        for f: in first.elems { f.drop() }
+        first mut&.drop(a);
+        known mut&.drop(a);
+    }
+    for r: in this*.rows.elems, i: usize in 0.. {
+        this.drop_formula(r);
+        r*.read mut&.clear();
+        try r*.read mut&.append(a, r*.text.text);
+        r*.problem = null;
+        r*.number = false;
+        f := Formula.parse(a, r*.read.text).ok orelse continue;
+        kept := first mut&.append(a, f);
+        if kept == .err {
+            f mut&.drop();
+            return kept;
+        }
+        d := f.defines? orelse continue;
+        if d.arguments.len == 0 {
+            if plain(f&)? => v: {
+                n := try this.need(d.name, v);
+                n.start(f32.from(v));
+                n*.row = i;
+                n*.used = true;
+                r*.number = true;
+                continue;
+            }
+        }
+        try known mut&.append(a, d);
+    }
+    // then with the definitions of all
+    for r: in this*.rows.elems {
+        if r*.number { continue }
+        read := Formula.parse(a, r*.read.text, known.elems);
+        if read.err => why: {
+            r*.problem = why;
+            continue;
+        }
+        r*.formula = read.ok;
+        if r*.slot == null and read.ok.kind != .number and read.ok.kind != .definition {
+            r*.slot = this*.slots;
+            this*.slots += 1;
+        }
+        for name: in read.ok.names.elems {
+            n := try this.need(name*, 1.0);
+            n*.used = true;
+        }
+    }
+    // (memory that ran out on the way: it is all read again)
+    this*.fresh = false;
+    return .ok;
+};
+
+// The number that a definition is, if it is no more than that.
+plain := proc(f: *Formula) -> ?f64 {
+    n := f*.nodes.elems[f*.root]*;
+    if n.op == .number { return n.value }
+    if n.op == .neg and f*.nodes.elems[n.a]*.op == .number { return -f*.nodes.elems[n.a]*.value }
+    return null;
+};
+
+// All lines of a sheet that have a picture.
+Plot.sheet := proc(this: *mut Self, s: *Sheet) {
+    for r: in s*.rows.elems {
+        if r*.hidden or r*.formula == null { continue }
+        f := r*.formula?;
+        if r*.slot? => slot: { this.formula(f&, "", .{ .color = this*.fig.series(slot % 8) }) }
+    }
+};

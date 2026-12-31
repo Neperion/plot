@@ -1,0 +1,67 @@
+// The built-in font (Inter: Latin and Greek letters, superscripts and the
+// signs of mathematics), for files and pictures, which need no fonts of the
+// system: a plot looks the same on every computer. In a window, ui's fonts
+// draw the text.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+text := import("media/text.nox");
+errors := import("errors.nox");
+Error := errors.Error;
+
+export {
+    Fonts,
+    REGULAR,
+    Measure,
+    letters,
+}
+
+REGULAR := builtin.read_file("../fonts/Inter-Regular.ttf");
+BOLD := builtin.read_file("../fonts/Inter-SemiBold.ttf");
+
+Fonts := struct { regular: text.Font, bold: text.Font };
+
+Fonts.new := proc() -> Result(Error, Self) {
+    regular := text.Font.parse(REGULAR&);
+    if regular.err => e: { return .{ .err = errors.of_font(e) } }
+    bold := text.Font.parse(BOLD&);
+    if bold.err => e: { return .{ .err = errors.of_font(e) } }
+    return .{ .ok = .{ .regular = regular.ok, .bold = bold.ok } };
+};
+
+Fonts.of := proc(this: *Self, bold: bool) -> *text.Font {
+    return this*.bold& if bold else this*.regular&;
+};
+
+// Who says how wide a text is: these fonts, or a window's.
+Measure := struct {
+    ctx: usize,
+    width: *proc(ctx: usize, bytes: *str, size: f32, bold: bool) -> f32,
+};
+
+width_of := proc(ctx: usize, bytes: *str, size: f32, bold: bool) -> f32 {
+    return text.width((*Fonts).from(ctx).of(bold), size, bytes);
+};
+
+Fonts.measure := proc(this: *Self) -> Measure {
+    return .{ .ctx = usize.from(this), .width = width_of& };
+};
+
+// Hands each letter's glyph and where it starts (in points from the first)
+// to `each`; returns how wide the text is.
+letters := proc(font: *text.Font, bytes: *[]u8, size: f32, each: proc(glyph: u32, x: f32)) -> f32 {
+    k := font.scale(size);
+    pen: f32 = 0.0;
+    before: ?u32 = null;
+    i: usize = 0;
+    while i < bytes.len {
+        (c:, n:) = text.next_char(bytes, i);
+        i += n;
+        glyph := font.glyph_index(c);
+        if before? => b: { pen += font.kerning(b, glyph) * k }
+        each(glyph, pen);
+        pen += font.advance(glyph) * k;
+        before = glyph;
+    }
+    return pen;
+};

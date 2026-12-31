@@ -1,0 +1,886 @@
+// Formulas typed by a person: `y = a sin(b x)`, `x² + y² < 9`, `r = 1 + cos θ`,
+// `(cos t, sin 2t)`, read into a list of steps that is worked out for many
+// places at once, or for a whole range of numbers at once.
+//
+//     f := try plot.Formula.parse(a, "a sin(b x)"&);
+//     f&.set("a"&, 2.0);                // a letter that nothing defines is a number to choose
+//     p.formula(f&, "wave");
+//
+// Written as on paper: `2x`, `a b`, `sin x`, `|x|`, `x²`, `√x`, `π`, `≤`, and
+// with a keyboard `x^2`, `sqrt(x)`, `pi`, `<=`. `{x > 0}` after it says where
+// it holds.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+
+export {
+    Definition,
+    Formula,
+    Kind,
+    Node,
+    Op,
+    Problem,
+    NONE,
+}
+
+NONE := u32.max;
+
+Op := union {
+    number:,
+    x:,
+    y:,
+    param:,
+    add:,
+    sub:,
+    mul:,
+    div:,
+    pow:,
+    neg:,
+    sin:,
+    cos:,
+    tan:,
+    asin:,
+    acos:,
+    atan:,
+    atan2:,
+    sinh:,
+    cosh:,
+    tanh:,
+    exp:,
+    ln:,
+    log10:,
+    sqrt:,
+    cbrt:,
+    abs:,
+    floor:,
+    ceil:,
+    round:,
+    sign:,
+    min:,
+    max:,
+    modulo:,
+    factorial:,
+    only:,                           // the first where the second is 0 or more, else nothing
+};
+
+// A step: what is done with the results of earlier ones.
+Node := struct { op: Op, a: u32 = 0, b: u32 = 0, value: f64 = 0.0 };
+
+// What a formula draws.
+Kind := union {
+    number:,                         // it has neither x nor y: a value
+    y_of_x:,
+    x_of_y:,
+    implicit:,                       // where both sides are the same
+    region: bool,                    // where the root is 0 or more (true: the edge doesn't belong to it)
+    polar:,                          // r of θ
+    parametric:,                     // (x, y) of t
+    point:,
+    definition:,                     // `a = 3`, `f(x) = x²`: for other formulas
+};
+
+// Why a formula could not be read, and where in it.
+Problem := struct { at: usize = 0, why: *str };
+
+Problem.describe := proc(self: Self) -> *str { return self.why };
+
+// A name that other formulas may use: a number (`a`), or a procedure (`f(x)`).
+Definition := struct {
+    name: *str,
+    arguments: *[]*str = []&,
+    text: *str,                      // what follows the `=`
+};
+
+// A formula as it was read; `drop` frees it.
+Formula := struct {
+    a: Allocator,
+    nodes: List(Node) = .{ },
+    kind: Kind = .number,
+    root: u32 = 0,
+    second: u32 = 0,                 // y of a point or a parametric curve
+    names: List(*str) = .{ },        // of the numbers to choose
+    values: List(f64) = .{ },
+    from: f64 = 0.0,                 // the range of t or θ
+    to: f64 = 2.0 * math.pi,
+    defines: ?Definition = null,
+};
+
+raw := proc(text: *str) -> *[]u8 { return text };
+
+Formula.drop := proc(this: *mut Self) {
+    a := this*.a;
+    this*.nodes mut&.drop(a);
+    for n: in this*.names.elems { a.free(raw(n*)) }
+    this*.names mut&.drop(a);
+    this*.values mut&.drop(a);
+    if this*.defines? => d: {
+        if d.arguments.len > 0 { a.free(d.arguments) }
+    }
+    this* = undefined;
+};
+
+// The number a letter stands for (1 until it is set). Nothing happens when
+// the formula hasn't that letter.
+Formula.set := proc(this: *mut Self, name: *str, value: f64) {
+    for n: in this*.names.elems, i: usize in 0.. {
+        if n*.eq(name) { this*.values.elems[i]* = value }
+    }
+};
+
+// ---------------------------------------------------------------- reading
+
+MOST := 4000;                        // steps
+DEEPEST := 64;                       // brackets, and definitions within definitions
+
+Token := union { end:, number: f64, name: *str, sign: char, power: f64 };
+
+Parser := struct {
+    a: Allocator,
+    f: *mut Formula,
+    text: *[]u8,
+    at: usize = 0,                   // where the next token begins
+    from: usize = 0,                 // where this one did
+    token: Token = .end,
+    problem: ?Problem = null,
+    depth: usize = 0,
+    known: *[]Definition,
+    bound: *[]Bound = []&,           // the arguments of the procedure being written out
+    uses_x: *mut bool,
+    uses_y: *mut bool,
+    uses_t: *mut bool,
+    uses_angle: *mut bool,
+    bars: usize = 0,                 // within `|`
+};
+
+Bound := struct { name: *str, node: u32 };
+
+FUNCTIONS: [28](*str, Op) = [
+    ("sin"&, .sin),
+    ("cos"&, .cos),
+    ("tan"&, .tan),
+    ("asin"&, .asin),
+    ("arcsin"&, .asin),
+    ("acos"&, .acos),
+    ("arccos"&, .acos),
+    ("atan"&, .atan),
+    ("arctan"&, .atan),
+    ("sinh"&, .sinh),
+    ("cosh"&, .cosh),
+    ("tanh"&, .tanh),
+    ("exp"&, .exp),
+    ("ln"&, .ln),
+    ("log"&, .log10),
+    ("sqrt"&, .sqrt),
+    ("cbrt"&, .cbrt),
+    ("abs"&, .abs),
+    ("floor"&, .floor),
+    ("ceil"&, .ceil),
+    ("round"&, .round),
+    ("sign"&, .sign),
+    ("min"&, .min),
+    ("max"&, .max),
+    ("mod"&, .modulo),
+    ("atan2"&, .atan2),
+    ("sgn"&, .sign),
+    ("root"&, .sqrt),
+];
+
+// Reads a formula. `known` are the definitions it may use. A letter that is
+// neither one of them nor x, y, t, θ or r becomes a number to choose.
+Formula.parse := proc(a: Allocator, text: *str, known: *[]Definition = []&) -> Result(Problem, Self) {
+    f := Self{ .a = a };
+    (x:, y:, t:, angle:) = (false, false, false, false);
+    p := Parser{ .a = a, .f = f mut&, .text = text, .known = known, .uses_x = x mut&, .uses_y = y mut&, .uses_t = t mut&, .uses_angle = angle mut& };
+    p mut&.whole();
+    if p.problem? => why: {
+        f mut&.drop();
+        return .{ .err = why };
+    }
+    return .{ .ok = f };
+};
+
+Parser.fail := proc(this: *mut Self, why: *str) {
+    if this*.problem == null { this*.problem = .{ .at = this*.from, .why = why } }
+    this*.token = .end;
+    this*.at = this*.text.len;
+};
+
+Parser.node := proc(this: *mut Self, op: Op, a: u32 = 0, b: u32 = 0, value: f64 = 0.0) -> u32 {
+    nodes := this*.f*.nodes mut&;
+    // the same step isn't done twice
+    for n: in nodes*.elems, i: u32 in 0.. {
+        if n*.op == op and n*.a == a and n*.b == b and u64.bitcast(n*.value) == u64.bitcast(value) { return i }
+    }
+    if nodes*.elems.len >= MOST {
+        this.fail("the formula is too long"&);
+        return 0;
+    }
+    if nodes.append(this*.a, .{ .op = op, .a = a, .b = b, .value = value }) == .err { this.fail("out of memory"&) }
+    return u32.from(nodes*.elems.len - 1) if nodes*.elems.len > 0 else 0;
+};
+
+letter := proc(c: u8) -> bool { return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' };
+digit := proc(c: u8) -> bool { return c >= '0' and c <= '9' };
+
+// The next token. Letters beside each other are one name when they make one
+// that is known, else each is its own: `ab` is `a b`.
+Parser.next := proc(this: *mut Self) {
+    if this*.problem != null { return }
+    text := this*.text;
+    while this*.at < text.len and (text[this*.at]* == ' ' or text[this*.at]* == '\t') { this*.at += 1 }
+    this*.from = this*.at;
+    if this*.at >= text.len {
+        this*.token = .end;
+        return;
+    }
+    c := text[this*.at]*;
+    if digit(c) or c == '.' and this*.at + 1 < text.len and digit(text[this*.at + 1]*) {
+        this.number();
+        return;
+    }
+    if letter(c) {
+        this.name();
+        return;
+    }
+    (code:, len:) = decode(text, this*.at);
+    this*.at += len;
+    // `<=` and its kin
+    if this*.at < text.len and text[this*.at]* == '=' and (code == '<' or code == '>') {
+        this*.at += 1;
+        code = '≤' if code == '<' else '≥';
+    }
+    switch code {
+        '−', '–' do { code = '-' }
+        '×', '·', '⋅', '∙' do { code = '*' }
+        '÷', '∕' do { code = '/' }
+        '²' do {
+            this*.token = .{ .power = 2.0 };
+            return;
+        }
+        '³' do {
+            this*.token = .{ .power = 3.0 };
+            return;
+        }
+        '⁴' do {
+            this*.token = .{ .power = 4.0 };
+            return;
+        }
+        'π', 'θ', 'φ', 'α', 'β', 'γ', 'δ', 'λ', 'μ', 'σ', 'τ', 'ω', '√' do {
+            this*.token = .{ .name = part(text, this*.from, this*.at) };
+            return;
+        }
+        '+', '-', '*', '/', '^', '(', ')', '[', ']', '{', '}', ',', '=', '<', '>', '≤', '≥', '|', '!', ':' do { }
+        else {
+            this.fail("this sign isn't known"&);
+            return;
+        }
+    }
+    this*.token = .{ .sign = code };
+};
+
+decode := proc(text: *[]u8, at: usize) -> (char, usize) {
+    if std.unicode.utf8_decode(text[at..]).ok => d: { return (d.char, d.len) }
+    return (std.unicode.replacement, 1);
+};
+
+part := proc(text: *[]u8, from: usize, to: usize) -> *str { return (*str).from_unchecked(text[from..to]) };
+
+Parser.number := proc(this: *mut Self) {
+    text := this*.text;
+    from := this*.at;
+    dot := false;
+    while this*.at < text.len and (digit(text[this*.at]*) or text[this*.at]* == '.' and !dot) {
+        dot = dot or text[this*.at]* == '.';
+        this*.at += 1;
+    }
+    // (`2e3` is a number, `2e` twice e)
+    k := this*.at;
+    if k + 1 < text.len and text[k]* == 'e' and (digit(text[k + 1]*) or k + 2 < text.len and (text[k + 1]* == '-' or text[k + 1]* == '+') and digit(text[k + 2]*)) {
+        k += 2;
+        while k < text.len and digit(text[k]*) { k += 1 }
+        this*.at = k;
+    }
+    this*.token = .{ .number = f64.parse(part(text, from, this*.at)).ok orelse 0.0 };
+};
+
+Parser.is_known := proc(this: *Self, name: *str) -> bool {
+    for f: in FUNCTIONS& {
+        if f*.0.eq(name) { return true }
+    }
+    for w: in ["pi"&, "theta"&, "tau"&]& {
+        if w*.eq(name) { return true }
+    }
+    for b: in this*.bound {
+        if b*.name.eq(name) { return true }
+    }
+    for d: in this*.known {
+        if d*.name.eq(name) { return true }
+    }
+    return false;
+};
+
+Parser.name := proc(this: *mut Self) {
+    text := this*.text;
+    from := this*.at;
+    end := from;
+    while end < text.len and (letter(text[end]*) or digit(text[end]*) or text[end]* == '_') { end += 1 }
+    // the longest that is known
+    to := end;
+    while to > from {
+        if this.is_known(part(text, from, to)) {
+            this*.at = to;
+            this*.token = .{ .name = part(text, from, to) };
+            return;
+        }
+        to -= 1;
+    }
+    // a letter, with the digits or the `_name` that follow it
+    to = from + 1;
+    if to < end and text[to]* == '_' {
+        to += 1;
+        while to < end and (letter(text[to]*) or digit(text[to]*)) { to += 1 }
+    } else {
+        while to < end and digit(text[to]*) { to += 1 }
+    }
+    this*.at = to;
+    this*.token = .{ .name = part(text, from, to) };
+};
+
+Parser.is_sign := proc(this: *Self, c: char) -> bool { return this*.token == .sign and this*.token.sign == c };
+
+Parser.take := proc(this: *mut Self, c: char) -> bool {
+    if !this.is_sign(c) { return false }
+    this.next();
+    return true;
+};
+
+Parser.want := proc(this: *mut Self, c: char, why: *str) {
+    if !this.take(c) { this.fail(why) }
+};
+
+Parser.relation := proc(this: *Self) -> ?char {
+    if this*.token != .sign { return null }
+    c := this*.token.sign;
+    return c if c == '=' or c == '<' or c == '>' or c == '≤' or c == '≥' else null;
+};
+
+// `name =` or `name(x, y) =` at the start.
+Parser.definition := proc(this: *mut Self) -> ?Definition {
+    text := this*.text;
+    i: usize = 0;
+    while i < text.len and text[i]* == ' ' { i += 1 }
+    from := i;
+    if i >= text.len { return null }
+    if letter(text[i]*) {
+        while i < text.len and (letter(text[i]*) or digit(text[i]*) or text[i]* == '_') { i += 1 }
+    } else if text[i]* >= 0xce and text[i]* <= 0xcf {
+        i += 2;                      // (a Greek letter)
+    }
+    if i == from or i > text.len { return null }
+    name := part(text, from, i);
+    // (`xy = 1` isn't a name: x and y are taken)
+    if name.eq("x"&) or name.eq("y"&) or name.eq("r"&) or name.eq("θ"&) or name.eq("t"&) { return null }
+    if i - from > 1 and letter(text[from]*) and !has_digit(name) and text[from + 1]* != '_' {
+        for c: in raw(name) {
+            if c* == 'x' or c* == 'y' {
+                // (letters multiplied, unless it is a procedure's name)
+                j := i;
+                while j < text.len and text[j]* == ' ' { j += 1 }
+                if j >= text.len or text[j]* != '(' { return null }
+            }
+        }
+    }
+    while i < text.len and text[i]* == ' ' { i += 1 }
+    arguments := List(*str){ };
+    if i < text.len and text[i]* == '(' {
+        i += 1;
+        while true {
+            while i < text.len and text[i]* == ' ' { i += 1 }
+            start := i;
+            while i < text.len and (letter(text[i]*) or digit(text[i]*) or text[i]* == '_') { i += 1 }
+            if start == i or arguments.elems.len >= 8 { return this.no_definition(arguments mut&) }
+            if arguments mut&.append(this*.a, part(text, start, i)) == .err { this.fail("out of memory"&) }
+            while i < text.len and text[i]* == ' ' { i += 1 }
+            if i >= text.len or text[i]* != ',' and text[i]* != ')' { return this.no_definition(arguments mut&) }
+            i += 1;
+            if text[i - 1]* == ')' { break }
+        }
+        while i < text.len and text[i]* == ' ' { i += 1 }
+    }
+    if i >= text.len or text[i]* != '=' { return this.no_definition(arguments mut&) }
+    defer arguments mut&.drop(this*.a);
+    kept := this*.a.dupe(arguments.elems);
+    if kept.ok => names: { return .{ .name = name, .arguments = names, .text = part(text, i + 1, text.len) } }
+    this.fail("out of memory"&);
+    return null;
+};
+
+has_digit := proc(name: *[]u8) -> bool {
+    for c: in name {
+        if digit(c*) { return true }
+    }
+    return false;
+};
+
+Parser.no_definition := proc(this: *mut Self, arguments: *mut List(*str)) -> ?Definition {
+    arguments.drop(this*.a);
+    return null;
+};
+
+// All of the text.
+Parser.whole := proc(this: *mut Self) {
+    f := this*.f;
+    if this.definition()? => d: {
+        f*.defines = d;
+        f*.kind = .definition;
+        // (read once with its arguments as numbers, to find what is wrong with it)
+        this*.at = usize.from(raw(d.text).ptr - this*.text.ptr);
+        bound := List(Bound){ };
+        for name: in d.arguments {
+            if bound mut&.append(this*.a, .{ .name = name*, .node = this.node(.x) }) == .err { this.fail("out of memory"&) }
+        }
+        this*.bound = bound.elems;
+        this.next();
+        f*.root = this.conditions(this.expression());
+        // (a function of x is also a curve)
+        if d.arguments.len == 1 and d.arguments[0]*.eq("x"&) { f*.kind = .y_of_x }
+        if this*.token != .end { this.fail("something is left over here"&) }
+        this*.bound = []&;
+        bound mut&.drop(this*.a);
+        return;
+    }
+    this.next();
+    if this*.token == .end and this*.problem == null {
+        this.fail("nothing is written yet"&);
+        return;
+    }
+    // `r = ...` is polar
+    polar := false;
+    if this*.token == .name and this*.token.name.eq("r"&) {
+        (at:, from:, token:) = (this*.at, this*.from, this*.token);
+        this.next();
+        if this.is_sign('=') {
+            polar = true;
+            this.next();
+        } else {
+            (this*.at, this*.from, this*.token) = (at, from, token);
+        }
+    }
+    if this.is_sign('(') and this.pair() { return }
+    left := this.expression();
+    if polar {
+        f*.kind = .polar;
+        f*.root = this.conditions(left);
+        if this*.token != .end { this.fail("something is left over here"&) }
+        return;
+    }
+    first := this.relation()? orelse NONE_SIGN;
+    if first == NONE_SIGN {
+        // no relation: a value, or a curve of x
+        f*.root = this.conditions(left);
+        f*.kind = .y_of_x if this*.uses_x* else .number;
+        if this*.uses_y* { this.fail("say what this is equal to"&) }
+        if this*.uses_angle* and !this*.uses_x* { f*.kind = .polar }
+        if this*.token != .end { this.fail("something is left over here"&) }
+        return;
+    }
+    left_is_y := this.is_only(left, .y);
+    left_is_x := this.is_only(left, .x);
+    (had_x:, had_y:) = (this*.uses_x*, this*.uses_y*);
+    this*.uses_x* = false;
+    this*.uses_y* = false;
+    this.next();
+    right := this.expression();
+    (right_x:, right_y:) = (this*.uses_x*, this*.uses_y*);
+    this*.uses_x* = had_x or right_x;
+    this*.uses_y* = had_y or right_y;
+    if first == '=' {
+        if left_is_y and !right_y {
+            f*.kind = .y_of_x;
+            f*.root = this.conditions(right);
+        } else if left_is_x and !right_x {
+            f*.kind = .x_of_y;
+            f*.root = this.conditions(right);
+        } else if this.is_only(right, .y) and !had_y {
+            f*.kind = .y_of_x;
+            f*.root = this.conditions(left);
+        } else if this.is_only(right, .x) and !had_x {
+            f*.kind = .x_of_y;
+            f*.root = this.conditions(left);
+        } else {
+            f*.kind = .implicit;
+            f*.root = this.conditions(this.node(.sub, left, right));
+        }
+    } else {
+        strict := first == '<' or first == '>';
+        root := this.difference(first, left, right);
+        // `1 < x < 3`
+        while this.relation()? => c: {
+            if c == '=' {
+                this.fail("`=` can't follow `<`"&);
+                break;
+            }
+            strict = strict or c == '<' or c == '>';
+            left = right;
+            this.next();
+            right = this.expression();
+            root = this.node(.min, root, this.difference(c, left, right));
+        }
+        f*.kind = .{ .region = strict };
+        f*.root = this.conditions(root);
+    }
+    if this*.token != .end { this.fail("something is left over here"&) }
+};
+
+NONE_SIGN := '\0';
+
+Parser.is_only := proc(this: *Self, n: u32, op: Op) -> bool {
+    return this*.problem == null and this*.f*.nodes.elems[usize.from(n)]*.op == op;
+};
+
+// 0 or more where the relation holds.
+Parser.difference := proc(this: *mut Self, c: char, left: u32, right: u32) -> u32 {
+    return this.node(.sub, right, left) if c == '<' or c == '≤' else this.node(.sub, left, right);
+};
+
+// `(x, y)`: a point, or a curve of t. False, with nothing taken, for a
+// bracket like any other.
+Parser.pair := proc(this: *mut Self) -> bool {
+    text := this*.text;
+    depth: usize = 0;
+    comma := false;
+    end := this*.from;
+    while end < text.len {
+        c := text[end]*;
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            depth -= 1;
+            if depth == 0 { break }
+        }
+        comma = comma or c == ',' and depth == 1;
+        end += 1;
+    }
+    if !comma { return false }
+    // (`(x, y)` ends the text, but for its conditions)
+    k := end + 1;
+    while k < text.len and text[k]* == ' ' { k += 1 }
+    if k < text.len and text[k]* != '{' { return false }
+    f := this*.f;
+    this.next();
+    f*.root = this.expression();
+    this.want(',', "a `,` belongs here"&);
+    f*.second = this.expression();
+    this.want(')', "a `)` is missing"&);
+    f*.kind = .parametric if this*.uses_t* else .point;
+    if this*.uses_x* or this*.uses_y* { this.fail("a point is written with numbers, or with t for a curve"&) }
+    if this.is_sign('{') { this.range_of_t() }
+    if this*.token != .end { this.fail("something is left over here"&) }
+    return true;
+};
+
+// `{0 < t < 5}`: numbers only.
+Parser.range_of_t := proc(this: *mut Self) {
+    this.next();
+    f := this*.f;
+    low := this.expression();
+    if this.relation() == null { this.fail("write `{0 < t < 5}`"&) }
+    this.next();
+    _ = this.expression();
+    if this.relation() == null { this.fail("write `{0 < t < 5}`"&) }
+    this.next();
+    high := this.expression();
+    this.want('}', "a `}` is missing"&);
+    if this*.problem != null { return }
+    if this.number_of(low)? => v: { f*.from = v }
+    if this.number_of(high)? => v: { f*.to = v }
+};
+
+Parser.number_of := proc(this: *Self, n: u32) -> ?f64 {
+    nodes := this*.f*.nodes.elems;
+    k := nodes[usize.from(n)]*;
+    switch k.op {
+        .number do { return k.value }
+        .neg do {
+            v := this.number_of(k.a)? orelse return null;
+            return -v;
+        }
+        .mul do { return (this.number_of(k.a)? orelse return null) * (this.number_of(k.b)? orelse return null) }
+        .div do { return (this.number_of(k.a)? orelse return null) / (this.number_of(k.b)? orelse return null) }
+        else { return null }
+    }
+};
+
+// `{x > 0}` after a formula, any number of them.
+Parser.conditions := proc(this: *mut Self, root: u32) -> u32 {
+    out := root;
+    while this.take('{') {
+        left := this.expression();
+        some := false;
+        while this.relation()? => c: {
+            some = true;
+            this.next();
+            right := this.expression();
+            out = this.node(.only, out, this.difference(c, left, right));
+            left = right;
+        }
+        if !some { this.fail("a condition needs `<` or `>`"&) }
+        this.want('}', "a `}` is missing"&);
+    }
+    return out;
+};
+
+Parser.expression := proc(this: *mut Self) -> u32 {
+    this*.depth += 1;
+    defer this*.depth -= 1;
+    if this*.depth > DEEPEST {
+        this.fail("too many brackets within each other"&);
+        return 0;
+    }
+    left := this.product();
+    while this*.problem == null {
+        if this.take('+') {
+            left = this.node(.add, left, this.product());
+        } else if this.take('-') {
+            left = this.node(.sub, left, this.product());
+        } else {
+            break;
+        }
+    }
+    return left;
+};
+
+// Whether a factor begins here without a sign before it: `2x`, `a (b + 1)`.
+Parser.begins := proc(this: *Self) -> bool {
+    switch this*.token {
+        .number, .name do { return true }
+        .sign => c: do { return c == '(' or c == '[' or c == '|' and this*.bars == 0 }
+        else { return false }
+    }
+};
+
+Parser.product := proc(this: *mut Self) -> u32 {
+    left := this.signed();
+    while this*.problem == null {
+        if this.take('*') {
+            left = this.node(.mul, left, this.signed());
+        } else if this.take('/') {
+            left = this.node(.div, left, this.signed());
+        } else if this.begins() {
+            left = this.node(.mul, left, this.power());
+        } else {
+            break;
+        }
+    }
+    return left;
+};
+
+// (`-x²` is `-(x²)`)
+Parser.signed := proc(this: *mut Self) -> u32 {
+    this*.depth += 1;
+    defer this*.depth -= 1;
+    if this*.depth > DEEPEST {
+        this.fail("too many signs in a row"&);
+        return 0;
+    }
+    if this.take('-') { return this.node(.neg, this.signed()) }
+    if this.take('+') { return this.signed() }
+    return this.power();
+};
+
+Parser.power := proc(this: *mut Self) -> u32 {
+    base := this.atom();
+    while this*.problem == null {
+        if this*.token.power => k: {
+            this.next();
+            base = this.node(.pow, base, this.node(.number, 0, 0, k));
+        } else if this.take('!') {
+            base = this.node(.factorial, base);
+        } else if this.take('^') {
+            // (2^3^2 is 2^(3^2))
+            return this.node(.pow, base, this.signed());
+        } else {
+            break;
+        }
+    }
+    return base;
+};
+
+Parser.atom := proc(this: *mut Self) -> u32 {
+    switch this*.token {
+        .number => v: do {
+            this.next();
+            return this.node(.number, 0, 0, v);
+        }
+        .name => n: do { return this.named(n) }
+        .sign => c: do {
+            if c == '(' or c == '[' {
+                bars := this*.bars;
+                this*.bars = 0;
+                this.next();
+                v := this.expression();
+                this*.bars = bars;
+                this.want(')' if c == '(' else ']', "a bracket isn't closed"&);
+                return v;
+            }
+            if c == '|' {
+                this*.bars += 1;
+                this.next();
+                v := this.expression();
+                this*.bars -= 1;
+                this.want('|', "a `|` is missing"&);
+                return this.node(.abs, v);
+            }
+        }
+        else { }
+    }
+    this.fail("a number, a letter or a bracket belongs here"&);
+    return 0;
+};
+
+Parser.named := proc(this: *mut Self, name: *str) -> u32 {
+    this.next();
+    for b: in this*.bound {
+        if b*.name.eq(name) { return b*.node }
+    }
+    if name.eq("√"&) { return this.node(.sqrt, this.signed()) }
+    for f: in FUNCTIONS& {
+        if f*.0.eq(name) { return this.function(f*.1) }
+    }
+    if name.eq("pi"&) or name.eq("π"&) { return this.node(.number, 0, 0, math.pi) }
+    if name.eq("tau"&) or name.eq("τ"&) { return this.node(.number, 0, 0, 2.0 * math.pi) }
+    for d: in this*.known {
+        if d*.name.eq(name) { return this.written_out(d) }
+    }
+    if name.eq("e"&) { return this.node(.number, 0, 0, math.e) }
+    if name.eq("x"&) {
+        this*.uses_x* = true;
+        return this.node(.x);
+    }
+    if name.eq("y"&) {
+        this*.uses_y* = true;
+        return this.node(.y);
+    }
+    if name.eq("t"&) {
+        this*.uses_t* = true;
+        return this.node(.x);
+    }
+    if name.eq("θ"&) or name.eq("theta"&) {
+        this*.uses_angle* = true;
+        return this.node(.x);
+    }
+    // a number to choose
+    f := this*.f;
+    for n: in f*.names.elems, i: usize in 0.. {
+        if n*.eq(name) { return this.node(.param, u32.from(i)) }
+    }
+    kept := this*.a.dupe(raw(name));
+    if kept.ok => k: {
+        if f*.names mut&.append(this*.a, (*str).from_unchecked(k)) == .ok {
+            if f*.values mut&.append(this*.a, 1.0) == .ok { return this.node(.param, u32.from(f*.names.elems.len) - 1) }
+        } else {
+            this*.a.free(k);
+        }
+    }
+    this.fail("out of memory"&);
+    return this.node(.number);
+};
+
+// `sin x`, `sin(x)`, `sin² x`, `max(a, b, c)`.
+Parser.function := proc(this: *mut Self, called: Op) -> u32 {
+    raised: ?f64 = null;
+    op := called;
+    if this*.token.power => k: {
+        raised = k;
+        this.next();
+    } else if this.take('^') {
+        // (`sin^2 x`; `sin^-1 x` is the arc sine)
+        back := this.take('-');
+        k := this*.token.number orelse 0.0;
+        this.next();
+        if back and k == 1.0 and (op == .sin or op == .cos or op == .tan) {
+            op = .asin if op == .sin else .acos if op == .cos else .atan;
+        } else if back or k <= 0.0 {
+            this.fail("write the power after the function: `(sin x)^n`"&);
+        } else {
+            raised = k;
+        }
+    }
+    out: u32 = 0;
+    if this.take('(') {
+        bars := this*.bars;
+        this*.bars = 0;
+        out = this.expression();
+        two := op == .min or op == .max or op == .modulo or op == .atan2;
+        n: usize = 1;
+        while this.take(',') {
+            n += 1;
+            if !two or n > 2 and op != .min and op != .max { this.fail("too many numbers for this function"&) }
+            out = this.node(op, out, this.expression());
+        }
+        if two and n < 2 { this.fail("this function takes two numbers"&) }
+        if !two { out = this.node(op, out) }
+        this*.bars = bars;
+        this.want(')', "a bracket isn't closed"&);
+    } else {
+        if op == .min or op == .max or op == .modulo or op == .atan2 { this.fail("a `(` belongs here"&) }
+        // (`sin 2x` is of 2x, `sin x cos x` a product)
+        arg := this.signed();
+        while this*.problem == null and this.begins() and !this.is_function() { arg = this.node(.mul, arg, this.power()) }
+        out = this.node(op, arg);
+    }
+    if raised? => k: { out = this.node(.pow, out, this.node(.number, 0, 0, k)) }
+    return out;
+};
+
+Parser.is_function := proc(this: *Self) -> bool {
+    name := this*.token.name orelse return false;
+    for f: in FUNCTIONS& {
+        if f*.0.eq(name) { return true }
+    }
+    return false;
+};
+
+// What a definition says, in place of its name.
+Parser.written_out := proc(this: *mut Self, d: *Definition) -> u32 {
+    bound := List(Bound){ };
+    defer bound mut&.drop(this*.a);
+    if d*.arguments.len > 0 {
+        if !this.take('(') {
+            this.fail("this name needs a `(`"&);
+            return 0;
+        }
+        for name: in d*.arguments, i: usize in 0.. {
+            if i > 0 { this.want(',', "this function takes more numbers"&) }
+            n := this.expression();
+            if bound mut&.append(this*.a, .{ .name = name*, .node = n }) == .err { this.fail("out of memory"&) }
+        }
+        this.want(')', "a bracket isn't closed"&);
+        if this*.problem != null { return 0 }
+    }
+    this*.depth += 1;
+    defer this*.depth -= 1;
+    if this*.depth > DEEPEST / 2 {
+        this.fail("a definition uses itself"&);
+        return 0;
+    }
+    inner := Self{
+        .a = this*.a,
+        .f = this*.f,
+        .text = d*.text,
+        .depth = this*.depth + 1,
+        .known = this*.known,
+        .bound = bound.elems,
+        .uses_x = this*.uses_x,
+        .uses_y = this*.uses_y,
+        .uses_t = this*.uses_t,
+        .uses_angle = this*.uses_angle,
+    };
+    inner mut&.next();
+    out := inner mut&.conditions(inner mut&.expression());
+    if inner.token != .end { inner mut&.fail("something is left over here"&) }
+    if inner.problem? => why: {
+        if this*.problem == null { this*.problem = .{ .at = this*.from, .why = why.why } }
+        this*.token = .end;
+    }
+    return out;
+};

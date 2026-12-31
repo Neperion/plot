@@ -1,0 +1,130 @@
+// What can't be drawn is an error that says why, and never ends the program.
+std := import("std.nox");
+using std.prelude;
+testing := std.testing;
+plot := import("../plot.nox");
+show := import("drawn.nox");
+Error := show.Error;
+
+refused := proc(expected: plot.Error, body: proc(p: *mut plot.Plot), location: *str) -> Result(Error) {
+    made := plot.text(.{ .allocator = testing.allocator }, body);
+    if made.err => e: {
+        if e.describe().eq(expected.describe()) { return .ok }
+        std.io.eprintln(f"says \"{e.describe()}\", not \"{expected.describe()}\" ({location})");
+        return .{ .err = .{ .std = testing.fail() } };
+    }
+    testing.allocator.free(made.ok);
+    std.io.eprintln(f"was drawn, not refused with \"{expected.describe()}\" ({location})");
+    return .{ .err = .{ .std = testing.fail() } };
+};
+
+test_lengths := proc() -> Result(Error) {
+    (two:, three:) = ([1.0, 2.0], [1.0, 2.0, 3.0]);
+    try refused(.different_lengths, proc(p:) { p.line(two&, three&) }, "line"&);
+    try refused(.different_lengths, proc(p:) { p.points(two&, three&) }, "points"&);
+    try refused(.different_lengths, proc(p:) { p.points(two&, two&, "", .{ .color_by = three& }) }, "color_by"&);
+    try refused(.different_lengths, proc(p:) { p.bars(two&, three&) }, "bars"&);
+    try refused(.different_lengths, proc(p:) { p.area(two&, three&) }, "area"&);
+    try refused(.different_lengths, proc(p:) { p.band(three&, three&, two&) }, "band"&);
+    try refused(.different_lengths, proc(p:) { p.errors(three&, three&, two&) }, "errors"&);
+    try refused(.no_length, proc(p:) { p.line(plot.every(1.0), plot.every(2.0)) }, "line of steps"&);
+    try refused(.no_length, proc(p:) { p.histogram(plot.every(1.0)) }, "histogram of steps"&);
+    try refused(.no_length, proc(p:) { p.heatmap(plot.every(1.0), 3) }, "heatmap of steps"&);
+    return .ok;
+};
+
+test_axes := proc() -> Result(Error) {
+    x := [1.0, 2.0];
+    try refused(.bad_range, proc(p:) {
+        p.x("", .{ .from = 2.0, .to = 2.0 });
+        p.line(x&, x&);
+    }, "empty"&);
+    try refused(.bad_range, proc(p:) {
+        p.x("", .{ .from = 3.0, .to = 2.0 });
+        p.line(x&, x&);
+    }, "backwards"&);
+    try refused(.bad_range, proc(p:) {
+        p.y("", .{ .from = f64.nan, .to = 2.0 });
+        p.line(x&, x&);
+    }, "not a number"&);
+    try refused(.bad_range, proc(p:) {
+        p.y("", .{ .from = 0.0, .to = f64.inf });
+        p.line(x&, x&);
+    }, "without an end"&);
+    try refused(.bad_range, proc(p:) {
+        p.y("", .{ .from = 0.0, .to = 2.0, .scale = .log });
+        p.line(x&, x&);
+    }, "logarithm of 0"&);
+    return .ok;
+};
+
+test_heatmaps := proc() -> Result(Error) {
+    v := [1.0, 2.0, 3.0, 4.0, 5.0];
+    try refused(.bad_shape, proc(p:) { p.heatmap(v&, 2) }, "a row not full"&);
+    try refused(.bad_shape, proc(p:) { p.heatmap(v&, 0) }, "no columns"&);
+    return .ok;
+};
+
+test_sizes := proc() -> Result(Error) {
+    x := [1.0, 2.0];
+    SIZES: [7]([2]f32, f32) = [([100000.0, 100000.0], 2.0), ([0.0, 100.0], 2.0), ([-5.0, 100.0], 1.0), ([f32.nan, 100.0], 1.0), ([100.0, 100.0], f32.nan), ([100.0, 100.0], 0.0), ([100.0, f32.inf], 1.0)];
+    for (size:, scale:) in SIZES& {
+        made := plot.picture(.{ .size = size, .scale = scale, .allocator = testing.allocator }, proc(p:) {
+            p.line(x&, x&);
+        });
+        if made.err => e: {
+            try testing.expect(e == .too_large or e == .no_size);
+            continue;
+        }
+        made.ok mut&.drop(testing.allocator);
+        return .{ .err = .{ .std = testing.fail() } };
+    }
+    return .ok;
+};
+
+test_files := proc() -> Result(Error) {
+    x := [1.0, 2.0];
+    jpg := plot.save("plot.jpg"&, .{ }, proc(p:) {
+        p.line(x&, x&);
+    });
+    if jpg.err => e: { try testing.expect(e == .unknown_kind) } else { return .{ .err = .{ .std = testing.fail() } } }
+    folder := plot.save("no/such/folder/plot.svg"&, .{ }, proc(p:) {
+        p.line(x&, x&);
+    });
+    if folder.err => e: { try testing.expect(e == .file) } else { return .{ .err = .{ .std = testing.fail() } } }
+    return .ok;
+};
+
+// Nothing to show, or numbers that have no place: a plot all the same.
+test_odd_numbers := proc() -> Result(Error) {
+    none: [0]f64 = [];
+    nan := [f64.nan, f64.nan];
+    huge := [-1.7e308, 1.7e308];
+    tiny := [5.0e-324, 1.0e-323];
+    same := [3.0, 3.0];
+    inf := [f64.inf, 1.0, -f64.inf, 2.0];
+    all: [6]*[]f64 = [none&, nan&, huge&, tiny&, same&, inf&];
+    for v: in all& {
+        c := v*;
+        for log: in [false, true]& {
+            d := try show.drawn(.{ }, proc(p:) {
+                if log* { p.y("", .{ .scale = .log }) }
+                p.line(plot.every(1.0), c, "line");
+                p.points(plot.every(1.0), c, "points");
+                p.area(plot.every(1.0), c, "area");
+                p.bars(plot.every(1.0), c, "bars");
+                p.errors(plot.every(1.0), c, c, "errors");
+            });
+            d.drop();
+        }
+        h := try show.drawn(.{ }, proc(p:) { p.histogram(c, "values") });
+        h.drop();
+        if c.len > 0 {
+            m := try show.drawn(.{ }, proc(p:) { p.heatmap(c, 1) });
+            m.drop();
+        }
+    }
+    e := try show.drawn(.{ }, proc(p:) { });
+    e.drop();
+    return .ok;
+};

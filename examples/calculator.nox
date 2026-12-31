@@ -1,0 +1,70 @@
+// A graphing calculator: type formulas on the left, drag the sliders of their
+// letters, drag and zoom the plot.
+//
+//     nox run examples/calculator.nox
+std := import("std.nox");
+using std.prelude;
+ui := import("ui");
+plot := import("../plot.nox");
+plot_ui := import("../plot_ui.nox");
+
+Calculator := struct {
+    sheet: plot.Sheet = plot.Sheet.new(std.heap.allocator),
+    graph: plot_ui.View = .{ .x = .{ .from = -10.0, .to = 10.0 }, .y = .{ .from = -7.0, .to = 7.0 } },
+};
+
+Calculator.show := proc(this: *mut Self, u: *mut ui.Ui) {
+    // (on a phone the formulas are below the plot)
+    if u*.size[0] < 620.0 {
+        u.column(.{ .width = .grow, .height = .grow }, proc() {
+            this.plot(u);
+            u.scroll("formulas"&, .{ .width = .grow, .height = .{ .fixed = 240.0 } }, proc() { this.formulas(u) });
+        });
+        return;
+    }
+    u.row(.{ .width = .grow, .height = .grow }, proc() {
+        u.scroll("formulas"&, .{ .width = .{ .fixed = 290.0 }, .height = .grow }, proc() { this.formulas(u) });
+        this.plot(u);
+    });
+};
+
+Calculator.formulas := proc(this: *mut Self, u: *mut ui.Ui) {
+    s := this*.sheet mut&;
+    u.column(.{ .width = .grow, .padding = ui.Insets.all(12.0), .gap = 8.0 }, proc() {
+        for r: in s*.rows.elems {
+            u.row(.{ .width = .grow, .gap = 8.0, .align_y = .center }, proc() {
+                c := this*.graph&.color(u, r*.slot);
+                u.box(.{ .width = .{ .fixed = 10.0 }, .height = .{ .fixed = 10.0 }, .radius = 5.0, .fill = c }, proc() { });
+                _ = u.text_field("formula"&, r*.text mut&);
+            });
+            if r*.problem? => p: { u.paragraph(f"{p.why}") }
+            if r*.value? => v: { u.caption(f"= {v}") }
+        }
+        if u.button("Add a formula") { _ = s.add(""&) }
+        _ = s.read();
+        for n: in s*.numbers.elems {
+            if !n*.used { continue }
+            u.label(f"{n*.name} = {n*.value#.2}");
+            _ = u.slider(n*.name, n*.value mut&, n*.low, n*.high);
+        }
+    });
+};
+
+Calculator.plot := proc(this: *mut Self, u: *mut ui.Ui) {
+    _ = plot_ui.view(u, "graph"&, this*.graph mut&, .{ .width = .grow, .height = .grow }, proc(p:) {
+        p.same_scale();
+        p.sheet(this*.sheet mut&);
+    });
+};
+
+export { Calculator, start }
+
+start := proc(this: *mut Calculator) {
+    for text: in ["y = a sin(b x)"&, "a = 2"&, "r = 4 cos(k θ)"&, "k = 5"&, "f(x) = x²/8 - 5"&, "y < f(x) - 1"&]& { _ = this*.sheet mut&.add(text*) }
+};
+
+main := proc() -> Result(ui.MediaError) {
+    static calculator: Calculator = .{ };
+    start(calculator mut&);
+    return ui.run(.{ .title = "Calculator"&, .size = [1100, 700] }, calculator mut&, Calculator.show);
+};

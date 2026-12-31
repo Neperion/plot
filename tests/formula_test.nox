@@ -1,0 +1,286 @@
+// Formulas: what they mean, what they come to, and the promise that a plot
+// without gaps rests on: no value is outside the range that is given for it.
+std := import("std.nox");
+using std.prelude;
+math := std.math;
+testing := std.testing;
+plot := import("../plot.nox");
+formulas := import("../plot/formula.nox");
+machines := import("../plot/machine.nox");
+Formula := plot.Formula;
+Machine := machines.Machine;
+Error := std.Error;
+
+read := proc(text: *str, known: *[]formulas.Definition = []&) -> Result(Error, Formula) {
+    made := Formula.parse(testing.allocator, text, known);
+    if made.err => e: {
+        std.io.eprintln(f"{text}: {e.why} (at {e.at})");
+        return .{ .err = testing.fail() };
+    }
+    return .{ .ok = made.ok };
+};
+
+// What the right side of `y = ...` comes to.
+value := proc(text: *str, x: f64, known: *[]formulas.Definition = []&) -> Result(Error, f64) {
+    f := try read(text, known);
+    defer f mut&.drop();
+    arena := std.heap.ArenaAllocator.new(testing.allocator);
+    defer arena mut&.drop();
+    m := try Machine.new(arena mut&.allocator(), f&);
+    return .{ .ok = m mut&.at(x, 0.0, f.root) };
+};
+
+test_values := proc() -> Result(Error) {
+    CASES: [38](*str, f64, f64) = [
+        ("y = 1 + 2 * 3"&, 0.0, 7.0),
+        ("y = 2 - 3 - 4"&, 0.0, -5.0),
+        ("y = 2x"&, 4.0, 8.0),
+        ("y = 2x²"&, 3.0, 18.0),
+        ("y = -x²"&, 3.0, -9.0),
+        ("y = 2^3^2"&, 0.0, 512.0),
+        ("y = x^-1"&, 4.0, 0.25),
+        ("y = 6/2(1 + 2)"&, 0.0, 9.0),
+        ("y = 1/2x"&, 4.0, 2.0),
+        ("y = (x + 1)(x - 1)"&, 3.0, 8.0),
+        ("y = x(x + 1)"&, 3.0, 12.0),
+        ("y = |x - 5|"&, 2.0, 3.0),
+        ("y = 2|x|"&, -2.0, 4.0),
+        ("y = √x"&, 9.0, 3.0),
+        ("y = √(x + 7)"&, 9.0, 4.0),
+        ("y = sin x"&, 0.5, 0.479425538604203),
+        ("y = sin 2x"&, 0.25, 0.479425538604203),
+        ("y = sin(x)cos(x)"&, 0.5, 0.42073549240394825),
+        ("y = sin²(x) + cos²(x)"&, 1.234, 1.0),
+        ("y = e^x"&, 1.0, 2.718281828459045),
+        ("y = ln(e)"&, 0.0, 1.0),
+        ("y = log 1000"&, 0.0, 3.0),
+        ("y = 5!"&, 0.0, 120.0),
+        ("y = π"&, 0.0, 3.141592653589793),
+        ("y = max(x, 3)"&, 2.0, 3.0),
+        ("y = min(x, 3, 1)"&, 2.0, 1.0),
+        ("y = mod(x, 3)"&, -1.0, 2.0),
+        ("y = floor(x)"&, -1.5, -2.0),
+        ("y = cbrt(x)"&, -27.0, -3.0),
+        ("y = x^(1/3)"&, 27.0, 3.0),
+        ("y = 1.5e3 x"&, 2.0, 3000.0),
+        ("y = .5x"&, 2.0, 1.0),
+        ("y = x · 2 × 3 ÷ 4"&, 2.0, 3.0),
+        ("y = x − 1"&, 2.0, 1.0),
+        ("y = x³ - 3x + 1"&, 2.0, 3.0),
+        ("y = 2πx"&, 0.5, 3.141592653589793),
+        ("y = atan2(1, x)"&, 1.0, 0.7853981633974483),
+        ("y = x {x > 0}"&, 2.0, 2.0),
+    ];
+    for (text:, x:, expected:) in CASES& {
+        v := try value(text, x);
+        if math.fabs(v - expected) > 1.0e-12 * math.max(1.0, math.fabs(expected)) {
+            std.io.eprintln(f"{text} at {x}: {v}, not {expected}");
+            return .{ .err = testing.fail() };
+        }
+    }
+    outside := try value("y = x {x > 0}"&, -2.0);
+    try testing.expect(outside != outside);
+    return .ok;
+};
+
+test_kinds := proc() -> Result(Error) {
+    CASES: [16](*str, formulas.Kind) = [
+        ("2 + 3"&, .number),
+        ("x²"&, .y_of_x),
+        ("y = x²"&, .y_of_x),
+        ("x² = y"&, .y_of_x),
+        ("x = y²"&, .x_of_y),
+        ("x² + y² = 4"&, .implicit),
+        ("y² = x"&, .x_of_y),
+        ("y < x"&, .{ .region = true }),
+        ("x² + y² ≤ 4"&, .{ .region = false }),
+        ("x² + y² <= 4"&, .{ .region = false }),
+        ("r = 1 + cos θ"&, .polar),
+        ("(cos t, sin t)"&, .parametric),
+        ("(1, 2)"&, .point),
+        ("a = 3"&, .definition),
+        ("f(x) = x²"&, .y_of_x),
+        ("g(u, v) = u v"&, .definition),
+    ];
+    for (text:, kind:) in CASES& {
+        f := try read(text);
+        defer f mut&.drop();
+        if f.kind != kind {
+            std.io.eprintln(f"{text}: another kind");
+            return .{ .err = testing.fail() };
+        }
+    }
+    return .ok;
+};
+
+test_letters_and_definitions := proc() -> Result(Error) {
+    f := try read("y = a sin(b x) + a"&);
+    defer f mut&.drop();
+    try testing.expect_equal(2, f.names.elems.len);
+    f mut&.set("a"&, 3.0);
+    f mut&.set("nothing"&, 3.0);
+    try testing.expect_equal(3.0, f.values.elems[0]*);
+
+    known: [3]formulas.Definition = [
+        .{ .name = "k"&, .text = "4"& },
+        .{ .name = "f"&, .arguments = ["x"&]&, .text = "x² + k"& },
+        .{ .name = "g"&, .arguments = ["u"&, "v"&]&, .text = "f(u) - v"& },
+    ];
+    try testing.expect_equal(13.0, try value("y = f(3)"&, 0.0, known&));
+    try testing.expect_equal(11.0, try value("y = g(x, 1) + k"&, 2.0, known&));
+    return .ok;
+};
+
+test_refused := proc() -> Result(Error) {
+    loop: [2]formulas.Definition = [
+        .{ .name = "p"&, .arguments = ["x"&]&, .text = "q(x) + 1"& },
+        .{ .name = "q"&, .arguments = ["x"&]&, .text = "p(x)"& },
+    ];
+    for text: in [""&, "y ="&, "y = 2 +"&, "y = (x"&, "y = x)"&, "y = sin"&, "y = max(1)"&, "y = atan2(1)"&, "y = sin(1, 2)"&, "x + y"&, "y = $"&, "y = p(x)"&, "(x, 1)"&, "1 < x = 3"&, "y = {x > 1"&, "y = x {3}"&, "y = |x"&]& {
+        made := Formula.parse(testing.allocator, text*, loop&);
+        if made.err => e: {
+            try testing.expect(e.why.len > 0 and e.at <= text*.len);
+            continue;
+        }
+        made.ok mut&.drop();
+        std.io.eprintln(f"{text*} was read");
+        return .{ .err = testing.fail() };
+    }
+    // as deep as anyone likes, and as long
+    a := testing.allocator;
+    for (open:, middle:, close:) in [("("&, "x"&, ")"&), ("-"&, "x"&, ""&), ("sin "&, "x"&, ""&), ("|"&, "x"&, "|"&), ("x^"&, "x"&, ""&), ("√"&, "x"&, ""&), ("x+"&, "x"&, ""&), ("{x>"&, "1"&, "}"&), ("1/"&, "x"&, ""&)] {
+        text := String{ };
+        defer text mut&.drop(a);
+        for _ in 0..20000 { try text mut&.append(a, open) }
+        try text mut&.append(a, middle);
+        for _ in 0..20000 { try text mut&.append(a, close) }
+        made := Formula.parse(a, text.text);
+        if made.err => e: { try testing.expect(e.why.len > 0) } else { made.ok mut&.drop() }
+    }
+    return .ok;
+};
+
+// A formula by chance, as text.
+some := proc(a: Allocator, out: *mut String, r: std.random.Random, depth: usize) -> Result(Error) {
+    if depth == 0 or r.below(u32, 5) == 0 {
+        switch r.below(u32, 5) {
+            0 do { try out.append(a, "x"&) }
+            1 do { try out.append(a, "y"&) }
+            2 do { try out.append(a, ["0"&, "1"&, "2"&, "0.5"&, "3"&, "10"&][r.below(usize, 6)]) }
+            3 do { try out.append(a, "x"&) }
+            else { try out.append(a, "π"&) }
+        }
+        return .ok;
+    }
+    try out.append(a, "("&);
+    if r.boolean() {
+        try some(a, out, r, depth - 1);
+        try out.append(a, [" + "&, " - "&, " * "&, "/"&, "^"&][r.below(usize, 5)]);
+        try some(a, out, r, depth - 1);
+    } else {
+        NAMES := ["sin"&, "cos"&, "tan"&, "asin"&, "acos"&, "atan"&, "sinh"&, "cosh"&, "tanh"&, "exp"&, "ln"&, "log"&, "sqrt"&, "cbrt"&, "abs"&, "floor"&, "ceil"&, "round"&, "sign"&, "min"&, "max"&, "mod"&, "atan2"&, "-"&, "!"&];
+        k := r.below(usize, 25);
+        if k < 24 { try out.append(a, NAMES[k]) }
+        try out.append(a, "("&);
+        try some(a, out, r, depth - 1);
+        if k >= 19 and k <= 22 {
+            try out.append(a, ", "&);
+            try some(a, out, r, depth - 1);
+        }
+        try out.append(a, ")"&);
+        if k == 24 { try out.append(a, "!"&) }
+    }
+    try out.append(a, ")"&);
+    return .ok;
+};
+
+test_ranges_hold := proc() -> Result(Error) {
+    random := std.random.Xoshiro256.new(21);
+    r := random mut&.random();
+    a := testing.allocator;
+    read_well: usize = 0;
+    for round: usize in 0..3000 {
+        arena := std.heap.ArenaAllocator.new(a);
+        defer arena mut&.drop();
+        text := String{ };
+        try some(arena mut&.allocator(), text mut&, r, 1 + r.below(usize, 4));
+        try text mut&.append(arena mut&.allocator(), " < 1"&);
+        f := Formula.parse(a, text.text).ok orelse continue;
+        defer f mut&.drop();
+        read_well += 1;
+        m := try Machine.new(arena mut&.allocator(), f&);
+        size := math.pow(10.0, r.float(f64) * 4.0 - 3.0);
+        (x0:, y0:) = ((r.float(f64) - 0.5) * 20.0, (r.float(f64) - 0.5) * 20.0);
+        if r.boolean() { (x0, y0) = (math.round(x0), math.round(y0)) }
+        all := m mut&.over(.{ .low = x0, .high = x0 + size }, .{ .low = y0, .high = y0 + size }, f.root);
+        xs: [machines.LANES]f64 = undefined;
+        ys: [machines.LANES]f64 = undefined;
+        for l: in 0..machines.LANES {
+            xs[l] = x0 + size * (0.0 if l == 0 else 1.0 if l == 1 else r.float(f64));
+            ys[l] = y0 + size * (0.0 if l == 0 else 1.0 if l == 2 else r.float(f64));
+        }
+        many := m mut&.block(xs&, ys&, f.root)*;
+        for l: in 0..machines.LANES {
+            v := m mut&.at(xs[l], ys[l], f.root);
+            slack := 1.0e-9 * (1.0 + math.fabs(v));
+            same := v != v and many[l] != many[l] or v == many[l] or math.fabs(v - many[l]) <= slack;
+            held := v != v or all.defined != .none and !(v < all.low - slack) and !(v > all.high + slack);
+            // (where it always has a value, it has one)
+            whole := v == v or all.defined != .all;
+            if !same or !held or !whole {
+                std.io.eprintln(f"{text.text} at {xs[l]}, {ys[l]}: {v}, among 64 {many[l]}, in {all.low} to {all.high} ({round})");
+                return .{ .err = testing.fail() };
+            }
+        }
+    }
+    try testing.expect(read_well > 2500);
+    return .ok;
+};
+
+test_no_memory := proc() -> Result(Error) {
+    known: [1]formulas.Definition = [.{ .name = "f"&, .arguments = ["x"&]&, .text = "x² + a"& }];
+    return testing.run_out_of_memory(proc(a:) -> {
+        for text: in ["y = a sin(b x) + f(x)"&, "g(u, v) = u v"&, "(cos t, sin t)"&, "c = 3"&]& {
+            made := Formula.parse(a, text*, known&);
+            if made.err => e: {
+                if e.why.eq("out of memory"&) { return .{ .err = .{ .alloc = .out_of_memory } } }
+                std.io.eprintln(f"{text*}: {e.why}");
+                return .{ .err = testing.fail() };
+            }
+            made.ok mut&.drop();
+        }
+        return .ok;
+    });
+};
+
+// Anything that can be typed.
+any_text := proc(input: *[]u8) -> Result(Error) {
+    text := (*str).parse(input).ok orelse return .ok;
+    known: [2]formulas.Definition = [
+        .{ .name = "f"&, .arguments = ["x"&]&, .text = "x² + a"& },
+        .{ .name = "b"&, .text = "f(b)"& },
+    ];
+    made := Formula.parse(testing.allocator, text, known&);
+    if made.err => e: {
+        try testing.expect(e.why.len > 0 and e.at <= input.len);
+        return .ok;
+    }
+    f := made.ok;
+    defer f mut&.drop();
+    arena := std.heap.ArenaAllocator.new(testing.allocator);
+    defer arena mut&.drop();
+    m := try Machine.new(arena mut&.allocator(), f&);
+    if f.nodes.elems.len > 0 {
+        _ = m mut&.at(0.5, 0.25, f.root);
+        _ = m mut&.over(.{ .low = -1.0, .high = 1.0 }, .{ .low = 0.0, .high = 1.0 }, f.root);
+    }
+    return .ok;
+};
+
+test_fuzz := proc() -> Result(Error) {
+    return testing.fuzz(any_text, .{
+        .name = "formula"&,
+        .seeds = ["y = a sin(b x)"&, "x² + y² <= 4 {x > 0}"&, "f(x) = |x|/√2"&, "(cos 3t, sin 4t) {0 < t < 3}"&, "r = 1 + 3cos(θ/3)"&, "g(u, v) = max(u, v)!^-1.5e3"&, "y = f(b) + mod(x, 2)"&]&,
+        .max_len = 200,
+    });
+};

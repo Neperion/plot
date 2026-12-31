@@ -1,0 +1,82 @@
+// plot: plots for Nox, in files, in windows and in pages.
+//
+//     plot := import("plot");
+//     try plot.save("coffee.svg"&, .{ }, proc(p:) {
+//         p.title("A cup of coffee");
+//         p.x("minutes");
+//         p.y("°C", .{ .from = 0 });
+//         p.line(minutes&, degrees&, "measured");
+//         p.curve(proc(x:) -> { return 20.0 + 70.0 * math.exp(-x / 30.0) }, "model");
+//     });
+column_ := import("plot/column.nox");
+color_ := import("plot/color.nox");
+scene_ := import("plot/scene.nox");
+figure_ := import("plot/figure.nox");
+marks_ := import("plot/marks.nox");
+_curve := import("plot/curve.nox");
+formula_ := import("plot/formula.nox");
+graph_ := import("plot/graph.nox");
+save_ := import("plot/save.nox");
+sheet_ := import("plot/sheet.nox");
+
+export {
+    Axis,
+    AreaLook,
+    BarLook,
+    Color,
+    Column,
+    DARK,
+    Error,
+    Formula,
+    FormulaLook,
+    Grid,
+    HeatLook,
+    HistogramLook,
+    LIGHT,
+    LineLook,
+    NoteLook,
+    Options,
+    Plot,
+    PointLook,
+    Shape,
+    Sheet,
+    Span,
+    Theme,
+    column,
+    every,
+    field,
+    picture,
+    rgb,
+    save,
+    text,
+}
+
+Plot := figure_.Plot;
+Axis := figure_.Axis;
+Grid := figure_.Grid;
+Span := figure_.Span;
+Column := column_.Column;
+every := column_.every;
+field := column_.field;
+column := column_.column;
+Color := color_.Color;
+Theme := color_.Theme;
+LIGHT := color_.LIGHT;
+DARK := color_.DARK;
+rgb := color_.rgb;
+Shape := scene_.Shape;
+Error := import("plot/errors.nox").Error;
+AreaLook := marks_.AreaLook;
+BarLook := marks_.BarLook;
+HeatLook := marks_.HeatLook;
+HistogramLook := marks_.HistogramLook;
+LineLook := marks_.LineLook;
+NoteLook := marks_.NoteLook;
+PointLook := marks_.PointLook;
+Formula := formula_.Formula;
+FormulaLook := graph_.FormulaLook;
+Options := save_.Options;
+picture := save_.picture;
+save := save_.save;
+text := save_.text;
+Sheet := sheet_.Sheet;
