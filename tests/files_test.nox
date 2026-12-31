@@ -193,3 +193,29 @@ test_png_is_the_picture := proc() -> Result(Error) {
     for p: in pic.pixels, q: in back.pixels { try testing.expect(p* == q*) }
     return .ok;
 };
+
+// A line straight up has a quicker way: the same picture as that of a line
+// that leans by less than can be seen.
+test_upright := proc() -> Result(Error) {
+    for width: in [0.4, 1.0, 2.0, 3.3, 9.0]& {
+        for scale: in [1.0, 2.0]& {
+            pictures: [2]image.Image = undefined;
+            for lean: in [0.0, 1.0e-4]&, pic: in pictures mut& {
+                pic* = try plot.picture(.{ .size = [120.0, 90.0], .scale = f32.from(scale*), .allocator = testing.allocator }, proc(p:) {
+                    p.x("", .{ .from = 0, .to = 3 });
+                    p.y("", .{ .from = 0, .to = 3 });
+                    for at: in [0.5, 1.2, 1.55, 2.1]&, i: in 1.. {
+                        p.line([at*, at* + lean*]&, [0.3, 0.3 + 0.6 * f64.from(i)]&, "", .{ .width = f32.from(width*) });
+                    }
+                });
+            }
+            defer for pic: in pictures mut& { pic.drop(testing.allocator) };
+            most: i32 = 0;
+            for a: in pictures[0].pixels, b: in pictures[1].pixels {
+                for d: in [i32.from(a*.r) - i32.from(b*.r), i32.from(a*.g) - i32.from(b*.g), i32.from(a*.b) - i32.from(b*.b)]& { most = std.math.max(most, std.math.abs(d*)) }
+            }
+            try testing.expect(most <= 3);
+        }
+    }
+    return .ok;
+};

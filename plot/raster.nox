@@ -387,7 +387,24 @@ stroke := proc(w: *Work, a: [2]f32, b: [2]f32, half: f32, area: Area) {
     length2 := dx * dx + dy * dy;
     per := 1.0 / length2 if length2 > 1.0e-12 else 0.0;
     length := math.sqrt(length2);
+    // Straight up or down, as most of a long line is: between its ends every
+    // row is the same.
+    row: [8]f32 = undefined;
+    upright := dx == 0.0 and here.right - here.left <= row.len;
+    if upright {
+        for v: in row mut&[0..here.right - here.left], x: usize in here.left.. {
+            v* = math.max(math.min(r - math.fabs(f32.from(x) + 0.5 - x0), 1.0), 0.0) * strength;
+        }
+    }
+    (upper:, lower:) = (math.min(y0, y1), math.max(y0, y1));
     for y: in here.top..here.bottom {
+        if upright and f32.from(y) + 0.5 >= upper and f32.from(y) + 0.5 <= lower {
+            cover := w*.cover[y * w*.width + here.left..y * w*.width + here.right];
+            for v: in cover, near: in row {
+                if near > v* { v* = near }
+            }
+            continue;
+        }
         py := f32.from(y) + 0.5 - y0;
         (left:, right:) = (here.left, here.right);
         if math.fabs(dy) > 1.0e-3 {

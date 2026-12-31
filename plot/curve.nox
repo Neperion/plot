@@ -235,7 +235,7 @@ Plot.under_pointer := proc(this: *Self) -> ?f64 {
 Plot.begin_curve := proc(this: *mut Self, name: Format, look: marks.LineLook) -> ?*mut Note {
     m := this.mark(name, look.color, .dash if look.dashed else .line)? orelse return null;
     this*.has_curves = true;
-    if this*.fig*.stage == .measure { return null }
+    if this*.fig*.stage == .measure or this*.fig*.stage == .closer { return null }
     return m;
 };
 

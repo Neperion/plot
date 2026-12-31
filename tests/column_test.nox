@@ -1,0 +1,124 @@
+// What a column spans is found many numbers at a time, for every type of
+// number: the same as one by one.
+std := import("std.nox");
+using std.prelude;
+testing := std.testing;
+plot := import("../plot.nox");
+column := import("../plot/column.nox");
+show := import("drawn.nox");
+Error := show.Error;
+
+LENGTHS: [16]usize = [0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 33, 64, 65, 100, 513, 1300];
+
+// As `Column.bounds`, one number after the other.
+plainly := proc(c: plot.Column, from: usize, to: usize) -> column.Bounds {
+    b := column.Bounds{ };
+    before := -f64.inf;
+    for i: in from..to {
+        v := c.at(i);
+        b.rising = b.rising and v >= before and v - v == 0.0;
+        before = v;
+        b mut&.add(v);
+    }
+    return b;
+};
+
+check := proc(c: plot.Column, from: usize, to: usize) -> Result(Error) {
+    want := plainly(c, from, to);
+    all := c.bounds(from, to, .{ .order = true, .positive = true });
+    try testing.expect_equal(want.any(), all.any());
+    try testing.expect_equal(want.low, all.low);
+    try testing.expect_equal(want.high, all.high);
+    try testing.expect_equal(want.positive, all.positive);
+    try testing.expect_equal(want.below, all.below);
+    try testing.expect_equal(want.rising, all.rising);
+    // (what wasn't asked for is said to be missing, never wrong)
+    some := c.bounds(from, to);
+    try testing.expect_equal(want.low, some.low);
+    try testing.expect_equal(want.high, some.high);
+    try testing.expect(some.partial or some.positive == want.positive and some.below == want.below);
+    // in two parts
+    middle := (from + to) / 2;
+    joined := c.bounds(from, middle, .{ .order = true, .positive = true });
+    joined mut&.join(c.bounds(middle, to, .{ .order = true, .positive = true }));
+    try testing.expect_equal(want.low, joined.low);
+    try testing.expect_equal(want.high, joined.high);
+    try testing.expect_equal(want.positive, joined.positive);
+    try testing.expect_equal(want.below, joined.below);
+    try testing.expect(to - from < 2 or want.rising == joined.rising);
+    return .ok;
+};
+
+with T: type {
+    filled := proc(items: *mut []T, r: std.random.Random, kind: usize) {
+        level: T = 1;
+        for x: in items, i: usize in 0.. {
+            small := r.below(u8, 100);
+            if kind == 0 {
+                // rising, now and then the same twice
+                if small > 30 and level < 120 { level += 1 }
+                x* = level;
+            } else if T.is.float() {
+                x* = T.from(small) - 50 if kind == 1 else T.from(small) + 1;
+                if kind == 3 and small < 9 { x* = [T.nan, T.inf, -T.inf][small % 3] }
+                if kind == 4 { x* = T.nan }
+            } else {
+                x* = T.from(small);
+                if kind == 1 and T.is.signed() { x* -= 50 }
+                if kind == 3 and small == 5 { x* = T.max }
+                if kind == 4 and small == 6 { x* = T.min }
+            }
+        }
+        // (a fall at the end alone)
+        if kind == 2 and items.len > 3 { items[items.len - 1]* = 0 }
+    };
+}
+
+every_kind := proc(T: type) -> Result(Error) {
+    source := std.random.Xoshiro256.new(3);
+    r := source mut&.random();
+    room: [1300]T = undefined;
+    rows: [1300]struct { other: u8, value: T } = undefined;
+    for n: in LENGTHS& {
+        for kind: usize in 0..5 {
+            items := room mut&[0..n*];
+            filled(items, r, kind);
+            c: plot.Column = items;
+            try check(c, 0, n*);
+            if n* > 5 { try check(c, 3, n* - 1) }
+            // the same, apart in memory
+            for x: in items, row: in rows mut&[0..n*] { row* = .{ .other = 9, .value = x* } }
+            try check(plot.field(rows[0..n*]&, "value"), 0, n*);
+        }
+    }
+    return .ok;
+};
+
+test_floats := proc() -> Result(Error) {
+    try every_kind(f64);
+    return every_kind(f32);
+};
+
+test_whole_numbers := proc() -> Result(Error) {
+    try every_kind(i16);
+    try every_kind(u16);
+    try every_kind(i32);
+    try every_kind(u32);
+    try every_kind(i64);
+    try every_kind(u64);
+    try every_kind(u8);
+    return every_kind(usize);
+};
+
+test_even := proc() -> Result(Error) {
+    for step: in [0.5, -0.5, 0.0, 3.0, 1.0e-3]& {
+        for start: in [0.0, -7.0, 7.0, 0.25]& {
+            for n: in LENGTHS& {
+                c := plot.every(step*, start*);
+                try check(c, 0, n*);
+                if n* > 5 { try check(c, 3, n* - 1) }
+            }
+        }
+    }
+    return .ok;
+};

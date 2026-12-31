@@ -89,20 +89,37 @@ NoteLook := struct { dot: bool = true, color: ?Color = null };
 // ---------------------------------------------------------------- numbers
 
 // What a column spans, looked at on every core when it is long.
-Figure.bounds := proc(this: *mut Self, c: Column, n: usize) -> Bounds {
-    pool := pens.threads_for(n, this*.pool)? orelse return c.bounds(0, n);
+Figure.bounds := proc(this: *mut Self, c: Column, n: usize, want: column.Want = .{ }) -> Bounds {
+    pool := pens.threads_for(n, this*.pool)? orelse return c.bounds(0, n, want);
     PART := 65536;
     parts := this.got(this*.a.alloc(Bounds, (n + PART - 1) / PART))? orelse return .{ };
-    job := BoundsJob{ .c = c, .out = parts, .part = PART };
+    job := BoundsJob{ .c = c, .want = want, .out = parts, .part = PART };
     _ = pool.each(n, PART, some_bounds, job&);
     all := Bounds{ };
     for p: in parts { all mut&.join(p*) }
     return all;
 };
 
-BoundsJob := struct { c: Column, out: *mut []Bounds, part: usize };
+BoundsJob := struct { c: Column, want: column.Want, out: *mut []Bounds, part: usize };
 
-some_bounds := proc(from: usize, to: usize, j: *BoundsJob) { j*.out[from / j*.part]* = j*.c.bounds(from, to) };
+some_bounds := proc(from: usize, to: usize, j: *BoundsJob) { j*.out[from / j*.part]* = j*.c.bounds(from, to, j*.want) };
+
+// Takes the numbers that a mark has along an axis into account for its range:
+// in the first round, and once more when it turned out to be logarithmic,
+// which `body` may say after its marks. Gives whether they rise, where that
+// is asked.
+Plot.span := proc(this: *mut Self, across: bool, c: Column, n: usize, order: bool = false) -> bool {
+    fig := this*.fig;
+    axis := this*.ax mut& if across else this*.ay mut&;
+    log := axis*.axis.scale == .log;
+    if fig*.stage == .closer and !log { return false }
+    // (what a window shows is known: nothing is to be looked for)
+    if !order and !log and (this*.view_x if across else this*.view_y) != null { return false }
+    b := fig.bounds(c, n, .{ .order = order, .positive = log });
+    axis*.data mut&.join(b);
+    if log { fig*.left_out += b.below }
+    return b.rising;
+};
 
 // A column of names becomes the places of those names: a name has one place,
 // in whatever order and however often it comes.
@@ -154,16 +171,6 @@ Plot.color_of := proc(this: *Self, m: *Note, chosen: ?Color, opacity: f32 = 1.0)
     return color.fade(chosen? orelse this*.fig.series(m*.slot), opacity);
 };
 
-// Whether numbers were left out since a logarithmic axis has no place for them.
-Plot.count_left_out := proc(this: *mut Self, axis: *figure.AxisState, b: Bounds, c: Column, n: usize) {
-    if axis*.axis.scale != .log or b.low > 0.0 or !b.any() { return }
-    left: usize = 0;
-    for i: in 0..math.min(n, 1000000) {
-        if c.at(i) <= 0.0 { left += 1 }
-    }
-    this*.fig*.left_out += left;
-};
-
 // ---------------------------------------------------------------- lines
 
 // A line from point to point, in their order. A value that isn't a number is
@@ -176,13 +183,13 @@ Plot.line := proc(this: *mut Self, x: Column, y: Column, name: Format = "", look
     n := this.length([xs, y]&)? orelse return;
     switch fig*.stage {
         .measure do {
-            b := fig.bounds(xs, n);
-            m*.rising = b.rising;
-            this*.ax.data mut&.join(b);
-            h := fig.bounds(y, n);
-            this*.ay.data mut&.join(h);
+            m*.rising = this.span(true, xs, n, true);
+            _ = this.span(false, y, n);
             this*.ay.room = true;
-            this.count_left_out(this*.ay&, h, y, n);
+        }
+        .closer do {
+            _ = this.span(true, xs, n);
+            _ = this.span(false, y, n);
         }
         .sample do { }
         .draw do {
@@ -216,14 +223,11 @@ Plot.trace := proc(this: *mut Self, pen: *mut Pen, x: Column, y: Column, n: usiz
             (first:, low:, high:, last:) = (this*.sy&.place(c*.first), this*.sy&.place(c*.low), this*.sy&.place(c*.high), this*.sy&.place(c*.last));
             pen.to(px, first);
             if c*.high > c*.low {
-                // (the way that turns less)
-                if math.fabs(first - low) <= math.fabs(first - high) {
-                    pen.to(px, low);
-                    pen.to(px, high);
-                } else {
-                    pen.to(px, high);
-                    pen.to(px, low);
-                }
+                // up and down once, not there and back: the ink is the same
+                pen.lift();
+                pen.to(px, low);
+                pen.to(px, high);
+                pen.lift();
                 pen.to(px, last);
             }
         }
@@ -346,15 +350,15 @@ Plot.points := proc(this: *mut Self, x: Column, y: Column, name: Format = "", lo
     }
     switch fig*.stage {
         .measure do {
-            b := fig.bounds(xs, n);
-            m*.rising = b.rising;
-            this*.ax.data mut&.join(b);
-            h := fig.bounds(y, n);
-            this*.ay.data mut&.join(h);
+            m*.rising = this.span(true, xs, n, true);
+            _ = this.span(false, y, n);
             this*.ax.room = true;
             this*.ay.room = true;
-            this.count_left_out(this*.ay&, h, y, n);
             if look.color_by? => key: { this.heat_of(fig.bounds(key, n), look.map, null, null, fig.text(look.label*)) }
+        }
+        .closer do {
+            _ = this.span(true, xs, n);
+            _ = this.span(false, y, n);
         }
         .sample do { }
         .draw do {
@@ -473,12 +477,15 @@ Plot.between := proc(this: *mut Self, x: Column, low: Column, high: Column, name
     n := this.length([xs, low, high]&)? orelse return;
     switch fig*.stage {
         .measure do {
-            b := fig.bounds(xs, n);
-            m*.rising = b.rising;
-            this*.ax.data mut&.join(b);
-            this*.ay.data mut&.join(fig.bounds(high, n));
-            if foot { this*.ay.foot = true } else { this*.ay.data mut&.join(fig.bounds(low, n)) }
+            m*.rising = this.span(true, xs, n, true);
+            _ = this.span(false, high, n);
+            if foot { this*.ay.foot = true } else { _ = this.span(false, low, n) }
             this*.ay.room = true;
+        }
+        .closer do {
+            _ = this.span(true, xs, n);
+            _ = this.span(false, high, n);
+            if !foot { _ = this.span(false, low, n) }
         }
         .sample do { }
         .draw do {
@@ -579,7 +586,7 @@ Plot.bars := proc(this: *mut Self, x: Column, y: Column, name: Format = "", look
     up := this.sums(this*.stack_up mut&, size)? orelse return;
     down := this.sums(this*.stack_down mut&, size)? orelse return;
     if fig*.stage == .measure {
-        b := xs.bounds(0, n);
+        b := xs.bounds(0, n, .{ .positive = true });
         m*.gap = f64.inf;
         for i: in 1..n {
             d := math.fabs(xs.at(i) - xs.at(i - 1));
@@ -595,7 +602,7 @@ Plot.bars := proc(this: *mut Self, x: Column, y: Column, name: Format = "", look
         lengths*.words = lengths*.words or (look.values and look.across);
         if !look.stacked or this*.bar_series == 0 { this*.bar_series += 1 }
     }
-    if fig*.stage == .sample { return }
+    if fig.between() { return }
     if !look.stacked and this*.bar_begun { this*.bar_at += 1 }
     this*.bar_begun = true;
     s_place := this*.sy if look.across else this*.sx;
@@ -687,13 +694,14 @@ Plot.histogram := proc(this: *mut Self, values: Column, name: Format = "", look:
     n := this.length([values]&)? orelse return;
     switch fig*.stage {
         .measure do {
-            m*.bounds = fig.bounds(values, n);
+            m*.bounds = fig.bounds(values, n, .{ .positive = true });
             m*.length = n;
             this*.ay.foot = true;
             this*.ay.room = true;
             if !m*.bounds.any() { return }
             this.choose_bins(m*.bounds, look, this.spread(values, n), n);
         }
+        .closer do { }
         .sample do {
             bins := this*.bins? orelse return;
             m*.counts = fig.got(fig*.a.alloc(f64, bins.count))? orelse return;
@@ -845,9 +853,9 @@ Plot.errors := proc(this: *mut Self, x: Column, y: Column, error: Column, name: 
     m := this.mark(name, look.color, .{ .dot = look.shape })? orelse return;
     xs := this.places(this*.ax mut&, x)? orelse return;
     n := this.length([xs, y, error]&)? orelse return;
-    if fig*.stage == .sample { return }
+    if fig.between() { return }
     if fig*.stage == .measure {
-        this*.ax.data mut&.join(fig.bounds(xs, n));
+        this*.ax.data mut&.join(fig.bounds(xs, n, .{ .positive = true }));
         this*.ax.room = true;
         this*.ay.room = true;
         for i: in 0..n {
@@ -959,7 +967,7 @@ Plot.heatmap := proc(this: *mut Self, values: Column, columns: usize, name: Form
             for v: in [up.from, up.to]& { this*.ay.data mut&.add(v*) }
             this.heat_of(fig.bounds(values, n), look.map, look.from, look.to, fig.text(name));
         }
-        .sample do { }
+        .closer, .sample do { }
         .draw do {
             seen_x := cells_seen(this*.sx&, across, columns)? orelse return;
             seen_y := cells_seen(this*.sy&, up, rows)? orelse return;
@@ -1025,7 +1033,7 @@ heat_rows := proc(from: usize, to: usize, j: *HeatJob) {
 // A line all the way across, at a limit or a target, with its name.
 Plot.horizontal := proc(this: *mut Self, y: f64, text: Format = "") {
     fig := this*.fig;
-    if fig*.why != null or fig*.stage == .sample { return }
+    if fig*.why != null or fig.between() { return }
     if fig*.stage == .measure {
         this*.ay.data mut&.add(y);
         this*.ay.room = true;
@@ -1043,7 +1051,7 @@ Plot.horizontal := proc(this: *mut Self, y: f64, text: Format = "") {
 // The same from bottom to top.
 Plot.vertical := proc(this: *mut Self, x: f64, text: Format = "") {
     fig := this*.fig;
-    if fig*.why != null or fig*.stage == .sample { return }
+    if fig*.why != null or fig.between() { return }
     if fig*.stage == .measure {
         this*.ax.data mut&.add(x);
         return;
@@ -1105,7 +1113,7 @@ Plot.draw_words := proc(this: *mut Self) {
 // A text at a place of the plot, with a dot there.
 Plot.note := proc(this: *mut Self, x: f64, y: f64, text: Format, look: NoteLook = .{ }) {
     fig := this*.fig;
-    if fig*.why != null or fig*.stage == .sample { return }
+    if fig*.why != null or fig.between() { return }
     if fig*.stage == .measure {
         this*.ax.data mut&.add(x);
         this*.ay.data mut&.add(y);

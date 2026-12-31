@@ -35,7 +35,7 @@ main := proc() -> Result(plot.Error) {
   can be dragged.
 - **Formulas can be typed**: `y = a sin(b x)`, `x² + y² < 25`, `r = 4 cos(5θ)`. A
   graphing calculator with sliders takes [70 lines](examples/calculator.nox).
-- **Ten million values take 60 ms** from memory to the finished PNG on four cores, with
+- **Ten million values take 35 ms** from memory to the finished PNG on four cores, with
   matplotlib 800 ms. [Every timing](docs/design.md#how-it-stays-fast).
 
 [Why it is the way it is](docs/design.md) has each choice, and what it takes from other

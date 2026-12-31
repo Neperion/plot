@@ -4,9 +4,11 @@
 // to data that is gone.
 //
 //   1. measure: what the numbers span, what texts there are;
-//   2. sample:  how high curves reach over that range, how full histograms are
+//   2. closer:  what a logarithmic axis needs to know of numbers of 0 or less
+//               (only when there are any and the axis was named after them);
+//   3. sample:  how high curves reach over that range, how full histograms are
 //               (only when there are any);
-//   3. draw:    all has its place, so marks go straight into the scene.
+//   4. draw:    all has its place, so marks go straight into the scene.
 //
 // So the order of calls never matters: an axis set after a line is an axis
 // set before it.
@@ -47,7 +49,7 @@ export {
 
 NO_COLOR := Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
 
-Stage := union { measure:, sample:, draw: };
+Stage := union { measure:, closer:, sample:, draw: };
 
 // From a number to another.
 Span := struct { from: f64, to: f64 };
@@ -182,6 +184,10 @@ Figure := struct {
 
 // A handle on its way to a place.
 Grab := struct { handle: usize, to: [2]f64 };
+
+// Whether this round is one between measuring and drawing, which only some
+// marks need.
+Figure.between := proc(this: *Self) -> bool { return this*.stage == .closer or this*.stage == .sample };
 
 // Keeps the first error; the marks after it do nothing.
 Figure.fail := proc(this: *mut Self, e: Error) {

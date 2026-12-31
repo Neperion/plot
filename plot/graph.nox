@@ -71,7 +71,7 @@ line_look := proc(look: FormulaLook) -> marks.LineLook {
 Plot.formula_curve := proc(this: *mut Self, m: *mut Note, machine: *mut Machine, root: u32, look: FormulaLook, turned: bool) {
     fig := this*.fig;
     along := this*.sy if turned else this*.sx;
-    if fig*.stage == .measure { return }
+    if fig*.stage == .measure or fig*.stage == .closer { return }
     if fig*.stage == .sample {
         h := this.heights(along)? orelse return;
         while h&.next()? => v: { h mut&.give(machine.at(v, v, root)) }
@@ -170,7 +170,7 @@ Plot.formula_path := proc(this: *mut Self, m: *mut Note, machine: *mut Machine, 
     step := (to - from) / f64.from(count);
     if !(step != 0.0) or step - step != 0.0 { return }
     if fig*.stage != .draw {
-        if fig*.stage == .sample { return }
+        if fig.between() { return }
         xs := fig.got(fig*.a.alloc(f64, count))? orelse return;
         ys := fig.got(fig*.a.alloc(f64, count))? orelse return;
         for i: in 0..count {

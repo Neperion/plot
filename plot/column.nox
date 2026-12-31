@@ -19,6 +19,7 @@ export {
     Even,
     Strided,
     Bounds,
+    Want,
     BLOCK,
     every,
     field,
@@ -46,6 +47,8 @@ Column := union {
 
 // Numbers that go up evenly, without an end: `every`.
 Even := struct { start: f64 = 0.0, step: f64 = 1.0 };
+
+Even.at := proc(this: *Self, i: usize) -> f64 { return this*.start + this*.step * f64.from(i) };
 
 // Numbers some way apart in memory: a field of structs, a column of a matrix.
 Strided := struct { at: [*]u8, len: usize, stride: isize, kind: Kind };
@@ -198,10 +201,16 @@ Bounds := struct {
     low: f64 = INF,              // (above `high`: there are none)
     high: f64 = -INF,
     positive: f64 = INF,         // the smallest above 0: where a logarithmic axis can start
-    rising: bool = true,         // each is at least the one before, and all are finite
+    below: usize = 0,            // how many are 0 or less, which have no place on it
+    partial: bool = false,       // there are some, but these two weren't asked for
+    rising: bool = true,         // each is at least the one before, and all are finite (false, too, when it wasn't asked for)
     first: f64 = 0.0,            // (to put parts together)
     last: f64 = 0.0,
 };
+
+// What is to be found out about a column beside its least and its greatest
+// number: each takes a look of its own.
+Want := struct { order: bool = false, positive: bool = false };
 
 Bounds.any := proc(self: Self) -> bool { return self.low <= self.high };
 
@@ -210,7 +219,7 @@ Bounds.add := proc(this: *mut Self, v: f64) {
     if v - v != 0.0 { return }       // (infinite, or not a number)
     this*.low = math.min(this*.low, v);
     this*.high = math.max(this*.high, v);
-    if v > 0.0 { this*.positive = math.min(this*.positive, v) }
+    if v > 0.0 { this*.positive = math.min(this*.positive, v) } else { this*.below += 1 }
 };
 
 // Takes what another spans in, whose numbers come after.
@@ -221,76 +230,133 @@ Bounds.join := proc(this: *mut Self, b: Self) {
     this*.low = math.min(this*.low, b.low);
     this*.high = math.max(this*.high, b.high);
     this*.positive = math.min(this*.positive, b.positive);
+    this*.below += b.below;
+    this*.partial = this*.partial or b.partial;
 };
 
-// Those of a block, four at a time.
-bounds_of := proc(v: *[]f64) -> Bounds {
-    V := Vec(4, f64);
-    low := V.splat(INF);
-    high := V.splat(-INF);
-    positive := V.splat(INF);
-    bad := V.splat(0.0);
-    whole := v.len / 4 * 4;
-    for i: in 0..whole by 4 {
-        x := V.from(v[i..i + 4]);
-        zero := x - x;                       // (not 0 for what is infinite or not a number)
-        good := zero == 0.0;
-        bad += good.select(V.splat(0.0), V.splat(1.0));
-        up := good.select(x, V.splat(INF));
-        down := good.select(x, V.splat(-INF));
-        low = (up < low).select(up, low);
-        high = (down > high).select(down, high);
-        above := (up > 0.0).select(up, V.splat(INF));
-        positive = (above < positive).select(above, positive);
-    }
-    b := Bounds{ .low = low.min(), .high = high.max(), .positive = positive.min(), .rising = bad.sum() == 0.0 };
-    for i: in whole..v.len {
-        b mut&.add(v[i]*);
-        b.rising = b.rising and v[i]* - v[i]* == 0.0;
-    }
-    if b.rising {
-        // (a sorted column is worth knowing: its lines are cut by looking for places, not by reading all)
-        falls := V.splat(0.0);
-        at: usize = 1;
-        while at + 4 <= v.len {
-            falls += (V.from(v[at..at + 4]) < V.from(v[at - 1..at + 3])).select(V.splat(1.0), V.splat(0.0));
-            at += 4;
+with T: type {
+    // The least and the greatest of a slice that isn't empty, many at a time.
+    // (What isn't a number is neither less nor greater than another.)
+    ends_of := proc(v: *[]T) -> (T, T) {
+        V := Vec(32 / T.size, T);
+        (from:, to:) = (T.inf, -T.inf) if T.is.float() else (T.max, T.min);
+        (low:, low2:) = (V.splat(from), V.splat(from));
+        (high:, high2:) = (V.splat(to), V.splat(to));
+        i: usize = 0;
+        while i + 2 * V.len <= v.len {
+            a := V.from(v[i..i + V.len]);
+            b := V.from(v[i + V.len..i + 2 * V.len]);
+            low = (a < low).select(a, low);
+            low2 = (b < low2).select(b, low2);
+            high = (a > high).select(a, high);
+            high2 = (b > high2).select(b, high2);
+            i += 2 * V.len;
         }
-        for i: in at..v.len {
-            if v[i]* < v[i - 1]* { falls[0] = falls[0] + 1.0 }
+        least := (low < low2).select(low, low2).min();
+        most := (high > high2).select(high, high2).max();
+        for x: in v[i..] {
+            if x* < least { least = x* }
+            if x* > most { most = x* }
         }
-        b.rising = falls.sum() == 0.0;
-    }
-    if v.len > 0 {
-        b.first = v[0]*;
-        b.last = v[v.len - 1]*;
-    }
-    return b;
-};
+        return (least, most);
+    };
+
+    // Whether each number is at least the one before, and is one.
+    is_rising := proc(v: *[]T) -> bool {
+        V := Vec(32 / T.size, T);
+        if v[0]* != v[0]* { return false }
+        i: usize = 1;
+        while i + V.len <= v.len {
+            if !(V.from(v[i..i + V.len]) >= V.from(v[i - 1..i - 1 + V.len])).all() { return false }
+            i += V.len;
+        }
+        for k: in i..v.len {
+            if !(v[k]* >= v[k - 1]*) { return false }
+        }
+        return true;
+    };
+
+    // The least number above 0, and how many aren't above it.
+    above_zero := proc(v: *[]T) -> (f64, usize) {
+        least := INF;
+        below: usize = 0;
+        for x: in v {
+            if x* > 0 { least = math.min(least, f64.from(x*)) } else if x* == x* { below += 1 }
+        }
+        return (least, below);
+    };
+
+    span_of := proc(v: *[]T, want: Want) -> Bounds {
+        if v.len == 0 { return .{ } }
+        b := Bounds{ .rising = false, .first = f64.from(v[0]*), .last = f64.from(v[v.len - 1]*) };
+        if want.order and is_rising(v) and b.first > -INF and b.last < INF {
+            b.rising = true;
+            (b.low, b.high) = (b.first, b.last);
+        } else {
+            (low:, high:) = ends_of(v);
+            (b.low, b.high) = (f64.from(low), f64.from(high));
+            if b.low == -INF or b.high == INF {
+                // (infinite numbers have no place: one by one)
+                b = .{ .first = b.first, .last = b.last };
+                for x: in v { b mut&.add(f64.from(x*)) }
+                b.rising = false;
+                return b;
+            }
+        }
+        if b.low > 0.0 {
+            b.positive = b.low;
+        } else if want.positive {
+            (b.positive, b.below) = above_zero(v);
+        } else {
+            b.partial = b.low <= b.high;
+        }
+        return b;
+    };
+}
 
 // What the numbers from `from` to `to` span.
-Column.bounds := proc(self: Self, from: usize, to: usize) -> Bounds {
-    all := Bounds{ };
-    if from >= to { return all }
-    if self.even => e: {
-        (a:, b:) = (e.start + e.step * f64.from(from), e.start + e.step * f64.from(to - 1));
-        all mut&.add(a);
-        all mut&.add(b);
-        if to - from > 2 and all.low <= 0.0 { all.positive = math.min(all.positive, math.fabs(e.step)) }
-        all.rising = e.step >= 0.0;
-        return all;
-    }
-    buffer: [BLOCK]f64 = undefined;
-    at := from;
-    while at < to {
-        n := math.min(to - at, BLOCK);
-        if self.f64 => s: {
-            all mut&.join(bounds_of(s[at..at + n]));
-        } else {
-            self.read(at, buffer[0..n] mut&);
-            all mut&.join(bounds_of(buffer[0..n]&));
+Column.bounds := proc(self: Self, from: usize, to: usize, want: Want = .{ }) -> Bounds {
+    if from >= to { return .{ } }
+    switch self {
+        .f64 => s: do { return span_of(s[from..to], want) }
+        .f32 => s: do { return span_of(s[from..to], want) }
+        .i16 => s: do { return span_of(s[from..to], want) }
+        .u16 => s: do { return span_of(s[from..to], want) }
+        .i32 => s: do { return span_of(s[from..to], want) }
+        .u32 => s: do { return span_of(s[from..to], want) }
+        .i64 => s: do { return span_of(s[from..to], want) }
+        .u64 => s: do { return span_of(s[from..to], want) }
+        .u8 => s: do { return span_of(s[from..to], want) }
+        .usize => s: do { return span_of(s[from..to], want) }
+        .even => e: do {
+            (a:, b:) = (e&.at(from), e&.at(to - 1));
+            all := Bounds{ .rising = (e.step >= 0.0 or to - from == 1) and a - a == 0.0 and b - b == 0.0, .first = a, .last = b };
+            all mut&.add(a);
+            all mut&.add(b);
+            if all.low > 0.0 or !all.any() { return all }
+            all.below = to - from;
+            if all.high <= 0.0 { return all }
+            // (the numbers of 0 or less are all at one end)
+            (low:, high:) = (from, to);
+            while low < high {
+                middle := low + (high - low) / 2;
+                if (e&.at(middle) > 0.0) == (a > 0.0) { low = middle + 1 } else { high = middle }
+            }
+            (all.positive, all.below) = (e&.at(low - 1), to - low) if a > 0.0 else (e&.at(low), low - from);
+            return all;
         }
-        at += n;
+        .names do { return .{ .low = f64.from(from), .high = f64.from(to - 1), .first = f64.from(from), .last = f64.from(to - 1) } }
+        .parts do {
+            all := Bounds{ };
+            buffer: [BLOCK]f64 = undefined;
+            at := from;
+            while at < to {
+                n := math.min(to - at, BLOCK);
+                self.read(at, buffer mut&[0..n]);
+                all mut&.join(span_of(buffer[0..n]&, want));
+                at += n;
+            }
+            return all;
+        }
     }
-    return all;
 };

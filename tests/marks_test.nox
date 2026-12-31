@@ -301,3 +301,27 @@ test_colors_by_name := proc() -> Result(Error) {
     try testing.expect_equal(2, of_b);
     return .ok;
 };
+
+// A logarithmic axis may be named before its marks or after them: the range
+// and what is said of the values without a place are the same.
+test_logarithmic_later := proc() -> Result(Error) {
+    x := [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    y := [0.0, 0.5, -3.0, 20.0, f64.nan, 0.0];
+    places: [2][2]f32 = undefined;
+    for first: in [true, false]&, place: in places mut& {
+        d := try drawn(.{ }, proc(p:) {
+            if first* { p.y("", .{ .scale = .log }) }
+            p.line(x&, y&, "line");
+            p.points(x&, y&, "points");
+            p.area(x&, y&, "area");
+            p.curve(proc(v:) -> { return v * v }, "curve");
+            if !first* { p.y("", .{ .scale = .log }) }
+        });
+        defer d.drop();
+        try testing.expect(d.says("9 values of 0 or less left out: a logarithmic axis has no place for them"&));
+        try testing.expect(d.at(2.0, 0.5)[1] < d.plane().y + d.plane().h);
+        place* = d.at(2.0, 0.5);
+    }
+    try near(places[0], places[1]);
+    return .ok;
+};

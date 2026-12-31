@@ -666,7 +666,19 @@ Plot.begin_part := proc(this: *mut Self) -> ?*mut Plot {
     return q;
 };
 
-// Whether any plot has marks that need the second round.
+// Whether numbers of 0 or less were passed over, and are on a logarithmic
+// axis after all.
+Plot.wants_closer := proc(this: *Self) -> bool {
+    for s: in [this*.ax&, this*.ay&]& {
+        if s**.axis.scale == .log and s**.data.partial { return true }
+    }
+    for q: in this*.parts.elems {
+        if q*.wants_closer() { return true }
+    }
+    return false;
+};
+
+// Whether any plot has marks that need the round before the last.
 Plot.wants_sample := proc(this: *Self) -> bool {
     if this*.has_curves or this*.histograms > 0 { return true }
     for q: in this*.parts.elems {
@@ -691,6 +703,16 @@ Figure.next := proc(this: *mut Self) -> bool {
     all := Rect{ .x = EDGE, .y = EDGE - 2.0, .w = this*.s.size[0] - EDGE * 2.0, .h = this*.s.size[1] - EDGE * 2.0 + 4.0 };
     switch this*.stage {
         .measure do {
+            if root.wants_closer() {
+                this*.stage = .closer;
+                this*.left_out = 0;
+                root.begin();
+                return true;
+            }
+            root.settle();
+            this*.stage = .sample if root.wants_sample() else .draw;
+        }
+        .closer do {
             root.settle();
             this*.stage = .sample if root.wants_sample() else .draw;
         }

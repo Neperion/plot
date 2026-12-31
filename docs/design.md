@@ -71,7 +71,7 @@ neighbours stay apart for people who don't see red or green, as in
 
 ## How it stays fast
 
-Ten million values become a picture in about 60 ms, 14 times as fast as with matplotlib. Both
+Ten million values become a picture in about 35 ms, 23 times as fast as with matplotlib. Both
 were measured on the same four cores, from the numbers in memory to the finished file, at 1440
 by 880 pixels, in milliseconds.
 
@@ -79,15 +79,17 @@ by 880 pixels, in milliseconds.
 |---|---|---|
 | Line of 100 values, SVG | 0.6 | 28 |
 | Line of 100 values, PNG | 22 | 74 |
-| Line of 10 million values, PNG | 58 | 800 |
-| 10 million points, PNG | 104 | 1614 |
-| Histogram of 10 million values, PNG | 46 | 360 |
+| Line of 10 million values, PNG | 35 | 800 |
+| 10 million points, PNG | 77 | 1614 |
+| Histogram of 10 million values, PNG | 34 | 360 |
 
 matplotlib uses one core, plot uses all of them. Julia's Makie is not measured yet. The
 programs are `bench/speed.nox` and `bench/speed.py`.
 
 - **Long lines** are reduced to the first, last, lowest and highest value of each column of
-  pixels, on every core. No peak is lost.
+  pixels, on every core. No peak is lost. All values are read again for each picture, many at a
+  time: two million take half a millisecond. So there is no index to build, to keep up to date
+  or to be wrong when a value changes.
 - **Crowds of points** (over 20,000) are counted for each place and shown as how dense they are,
   which also says more than a blot does.
 - **Curves** are worked out where they bend, and halved until a straight line fits. The steps are
@@ -103,13 +105,11 @@ programs are `bench/speed.nox` and `bench/speed.py`.
 
 In the order in which it is planned:
 
-1. An index over long columns. In a page, dragging a line of two million values manages about 20
-   pictures a second. Smaller plots keep 50 to 60.
-2. Drawing on the graphics card, chosen by plot itself when there is one and enough data. The
+1. Drawing on the graphics card, chosen by plot itself when there is one and enough data. The
    picture must be the same with and without it.
-3. Axes of dates and times, films, zooming with two fingers, moving and zooming a figure of several
+2. Axes of dates and times, films, zooming with two fingers, moving and zooming a figure of several
    plots.
-4. Contours, 3D and PDF.
+3. Contours, 3D and PDF.
 
 Known faults:
 
